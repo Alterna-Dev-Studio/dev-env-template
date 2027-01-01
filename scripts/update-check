@@ -7,6 +7,9 @@ the pytaiga-mcp checkout the launcher uses (PYTAIGA_MCP_HOME, default
 fetched into a temporary repository that borrows the checkout's objects, so the
 checkout's refs, FETCH_HEAD, index and config stay exactly as they were.
 
+A taiga-mcp install the launcher would refuse to start (relative PYTAIGA_MCP_HOME,
+no .venv/bin/python, or a missing src/server_*.py) is reported as unusable.
+
 Every git command, including each network fetch, is stopped after --timeout
 seconds (default 60) together with any transport it started; a remote that
 does not answer in time is reported as unavailable.
@@ -33,8 +36,9 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_TEMPLATE_URL = "https://github.com/Alterna-Dev-Studio/dev-env-template.git"
 DEFAULT_TIMEOUT = 60
 MCP_FILES = ("pyproject.toml", "uv.lock", "src/server_workflow.py", "src/server_full.py")
-NEEDS_ACTION = {"behind", "diverged", "unlinked", "missing"}
-NOT_COMPARED = {"unavailable", "pinned"}
+LAUNCHER_MODES = ("workflow", "full")
+NEEDS_ACTION = {"behind", "diverged", "unlinked", "missing", "unusable"}
+NOT_COMPARED = {"unavailable"}
 
 
 class Unavailable(Exception):
@@ -247,30 +251,53 @@ def default_branch(home, url, timeout=DEFAULT_TIMEOUT):
     return match.group(1)
 
 
+def launcher_missing(home):
+    """The files scripts/taiga-mcp requires before it starts, in either mode, that `home` lacks."""
+    needed = [home / ".venv/bin/python", *(home / "src" / f"server_{mode}.py" for mode in LAUNCHER_MODES)]
+    return [path for path in needed if not path.is_file()]
+
+
 def check_taiga_mcp(home=None, timeout=DEFAULT_TIMEOUT):
     """Compare the pytaiga-mcp checkout the launcher uses with its configured upstream.
 
     `timeout` is the number of seconds each git command, including the fetch, may take.
     """
-    home = Path(home or os.environ.get("PYTAIGA_MCP_HOME") or Path.home() / "work/utils/pytaiga-mcp").expanduser()
+    default = Path.home() / "work/utils/pytaiga-mcp"
+    home = Path(home or os.environ.get("PYTAIGA_MCP_HOME") or default).expanduser()
     result = {"component": "taiga-mcp", "status": "unavailable", "local": None, "remote": None,
               "upstream": "-", "path": str(home), "notes": [], "next": []}
+    # Each case the launcher refuses to start is "unusable" and needs action; only a
+    # launchable install that cannot be compared is "unavailable".
     if not home.is_absolute():
-        result["notes"].append(f"PYTAIGA_MCP_HOME must be an absolute path, not {home}")
+        result["status"] = "unusable"
+        result["notes"].append(f"PYTAIGA_MCP_HOME must be an absolute path, not {home};"
+                               " dv taiga-mcp will not start")
+        result["next"].append(f"set PYTAIGA_MCP_HOME to an absolute path"
+                              f" (export PYTAIGA_MCP_HOME={default}) or unset it")
         return result
     if not home.exists():
         result["status"] = "missing"
         result["next"].append("dv taiga-mcp install")
         return result
     marker = home / ".installed"
-    if marker.is_file() and (home / "src").is_dir():
-        fields = marker.read_text().split()
-        result.update(status="pinned", local=fields[0] if fields else None)
-        result["notes"] += ["install written by another project's pinned installer"
-                            " (e.g. internal-infra tools/pytaiga-mcp/install.sh)",
-                            "dv's launcher needs a pytaiga-mcp checkout with .venv;"
-                            " this install is not compared with an upstream"]
-        result["next"].append("unset PYTAIGA_MCP_HOME or set it to a checkout from dv taiga-mcp install")
+    if missing := launcher_missing(home):
+        result["status"] = "unusable"
+        if marker.is_file() and (home / "src").is_dir():
+            fields = marker.read_text().split()
+            result["local"] = fields[0] if fields else None
+            result["notes"] += ["install written by another project's pinned installer"
+                                " (e.g. internal-infra tools/pytaiga-mcp/install.sh)",
+                                "dv's launcher needs a pytaiga-mcp checkout with .venv;"
+                                " dv taiga-mcp will not start with this install"]
+            result["next"].append("unset PYTAIGA_MCP_HOME or set it to a checkout from dv taiga-mcp install")
+        elif missing == [home / ".venv/bin/python"] and all((home / name).is_file() for name in MCP_FILES):
+            result["notes"].append(f"{missing[0]} is missing; dv taiga-mcp will not start")
+            result["next"].append("dv taiga-mcp install")
+        else:
+            result["notes"].append(f"{home} is not a pytaiga-mcp checkout;"
+                                   f" dv taiga-mcp needs {', '.join(str(p.relative_to(home)) for p in missing)}")
+            result["next"].append(f"move {home} aside and run dv taiga-mcp install,"
+                                  " or set PYTAIGA_MCP_HOME to a pytaiga-mcp checkout")
         return result
     if any(not (home / name).is_file() for name in MCP_FILES):
         result["notes"].append(f"{home} is not a pytaiga-mcp checkout")

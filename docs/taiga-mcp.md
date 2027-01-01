@@ -40,11 +40,20 @@ the same version number. The `taiga-mcp` line shows one of these statuses:
 - `diverged`: both sides have commits. Reconcile them by hand; the check suggests a
   `git log` to compare them.
 - `missing`: there is no checkout at that path. Run `dv taiga-mcp install`.
-- `unavailable`: the path isn't a pytaiga-mcp Git checkout, `PYTAIGA_MCP_HOME` isn't absolute,
-  or the upstream couldn't be reached. The note says which.
-- `pinned`: the path holds an `.installed` marker and a `src/` directory, which another
-  project's pinned installer writes. dv's launcher can't run that layout, so it isn't
-  compared. Unset `PYTAIGA_MCP_HOME` or point it at a checkout from `dv taiga-mcp install`.
+- `unusable`: the launcher would refuse to start, so this needs fixing. The check uses the
+  launcher's own rule: `PYTAIGA_MCP_HOME` must be absolute (a leading `~` is expanded), and the
+  path must hold `.venv/bin/python`, `src/server_workflow.py` and `src/server_full.py`. The note
+  and `next:` line say which case it is:
+  - `PYTAIGA_MCP_HOME` is relative: set it to an absolute path, or unset it to use
+    `~/work/utils/pytaiga-mcp`.
+  - a pytaiga-mcp checkout with no `.venv`: run `dv taiga-mcp install`.
+  - an install from another project's pinned installer (an `.installed` marker and a `src/`
+    directory, with `venv/` instead of `.venv/`): unset `PYTAIGA_MCP_HOME` or point it at a
+    checkout from `dv taiga-mcp install`.
+  - anything else, such as an empty directory or a file: move it aside and run
+    `dv taiga-mcp install`, or point `PYTAIGA_MCP_HOME` at a pytaiga-mcp checkout.
+- `unavailable`: the launcher can start, but the checkout couldn't be compared: it isn't a Git
+  checkout, or the upstream couldn't be reached in time. The note says which.
 
 A detached HEAD is compared with origin's default branch and noted as `pinned at <commit>`.
 A branch with no upstream is compared with origin's default branch too. Uncommitted changes

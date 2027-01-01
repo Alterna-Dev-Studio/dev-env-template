@@ -72,14 +72,23 @@ class UpdateCheckTests(unittest.TestCase):
         (self.seed / "uv.lock").write_text("lock 1\n")
         (self.seed / "src/server_workflow.py").write_text("workflow\n")
         (self.seed / "src/server_full.py").write_text("full\n")
+        (self.seed / ".gitignore").write_text(".venv/\n")
         self.git(self.seed, "init", "-q", "-b", "main")
         self.commit(self.seed, "fork start")
         self.git(self.seed, "push", "-q", str(self.fork), "main")
         mcp = self.tmp / "mcp"
         self.git(self.tmp, "clone", "-q", str(self.fork), str(mcp))
+        self.add_venv(mcp)
         self.env["PYTAIGA_MCP_HOME"] = str(mcp)
         self.watched.append(mcp)
         return mcp
+
+    def add_venv(self, checkout):
+        """What `dv taiga-mcp install` adds: .venv/bin/python, here a stub that reports its start."""
+        python = checkout / ".venv/bin/python"
+        python.parent.mkdir(parents=True)
+        python.write_text("#!/bin/sh\necho started \"$@\"\n")
+        python.chmod(0o755)
 
     def fork_commit(self, name, text):
         (self.seed / name).write_text(text)
@@ -299,6 +308,7 @@ class UpdateCheckTests(unittest.TestCase):
         default = self.tmp / "work/utils/pytaiga-mcp"
         default.parent.mkdir(parents=True)
         self.git(self.tmp, "clone", "-q", str(self.fork), str(default))
+        self.add_venv(default)
         self.watched.append(default)
         del self.env["PYTAIGA_MCP_HOME"]
         result = self.check(copy)
@@ -313,9 +323,11 @@ class UpdateCheckTests(unittest.TestCase):
 
         self.env["PYTAIGA_MCP_HOME"] = "relative/dir"
         result = self.check(copy)
-        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
-        self.assertEqual(self.line(result, "taiga-mcp")[1], "unavailable")
-        self.assertIn("must be an absolute path", result.stdout)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(self.line(result, "taiga-mcp")[1], "unusable")
+        self.assertIn("note: PYTAIGA_MCP_HOME must be an absolute path, not relative/dir", result.stdout)
+        self.assertIn(f"next: set PYTAIGA_MCP_HOME to an absolute path"
+                      f" (export PYTAIGA_MCP_HOME={default}) or unset it", result.stdout)
 
     def test_missing_mcp_checkout_needs_an_install(self):
         copy = self.linked_copy()
@@ -326,16 +338,76 @@ class UpdateCheckTests(unittest.TestCase):
         self.assertEqual(self.line(result, "taiga-mcp")[1], "missing")
         self.assertIn("next: dv taiga-mcp install", result.stdout)
 
-    def test_a_directory_that_is_not_a_checkout_is_unavailable(self):
+    def test_a_directory_that_is_not_a_checkout_is_unusable(self):
         copy = self.linked_copy()
         other = self.tmp / "other"
         other.mkdir()
         self.env["PYTAIGA_MCP_HOME"] = str(other)
 
         result = self.check(copy)
-        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
-        self.assertEqual(self.line(result, "taiga-mcp")[1], "unavailable")
-        self.assertIn("is not a pytaiga-mcp checkout", result.stdout)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(self.line(result, "taiga-mcp")[1], "unusable")
+        self.assertIn(f"note: {other} is not a pytaiga-mcp checkout", result.stdout)
+        self.assertIn(f"next: move {other} aside and run dv taiga-mcp install,"
+                      " or set PYTAIGA_MCP_HOME to a pytaiga-mcp checkout", result.stdout)
+
+    def test_a_checkout_without_its_virtual_environment_is_unusable(self):
+        copy = self.linked_copy()
+        shutil.rmtree(self.mcp / ".venv")
+
+        result = self.check(copy)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(self.line(result, "taiga-mcp")[1], "unusable")
+        self.assertIn(f"note: {self.mcp / '.venv/bin/python'} is missing; dv taiga-mcp will not start",
+                      result.stdout)
+        self.assertIn("next: dv taiga-mcp install\n", result.stdout)
+
+    def test_the_check_and_the_launcher_agree_on_whether_the_checkout_is_usable(self):
+        """For each layout, the launcher starts in both modes exactly when the check does not ask for a fix."""
+        copy = self.linked_copy()
+        self.env.update(TAIGA_API_URL="http://taiga.invalid/api/v1", TAIGA_USERNAME="u",
+                        TAIGA_PASSWORD="p")
+        layouts = {"usable checkout": str(self.mcp), "relative path": "relative/dir",
+                   "missing": str(self.tmp / "nowhere")}
+        empty = self.tmp / "empty"
+        empty.mkdir()
+        layouts["empty directory"] = str(empty)
+        afile = self.tmp / "a-file"
+        afile.write_text("not a directory\n")
+        layouts["a file"] = str(afile)
+        pinned = self.tmp / "pinned"
+        (pinned / "src/src").mkdir(parents=True)
+        (pinned / "src/src/server.py").write_text("server\n")
+        (pinned / "venv/bin").mkdir(parents=True)
+        (pinned / "venv/bin/python").write_text("")
+        (pinned / ".installed").write_text("ec361ec5b1e0f00d ab12cd34 mcp[cli]>=1.2,<2\n")
+        layouts["pinned install"] = str(pinned)
+        novenv = self.tmp / "novenv"
+        self.git(self.tmp, "clone", "-q", str(self.fork), str(novenv))
+        layouts["checkout without .venv"] = str(novenv)
+        noworkflow = self.tmp / "noworkflow"
+        self.git(self.tmp, "clone", "-q", str(self.fork), str(noworkflow))
+        self.add_venv(noworkflow)
+        (noworkflow / "src/server_workflow.py").unlink()
+        layouts["checkout without server_workflow.py"] = str(noworkflow)
+        exported = self.tmp / "exported"
+        shutil.copytree(self.mcp, exported, ignore=shutil.ignore_patterns(".git"))
+        layouts["copy without Git"] = str(exported)
+
+        for name, home in layouts.items():
+            with self.subTest(name):
+                self.env["PYTAIGA_MCP_HOME"] = home
+                starts = []
+                for mode in ("workflow", "full"):
+                    launch = subprocess.run([str(ROOT / "scripts/taiga-mcp"), mode], cwd=self.tmp,
+                                            env=self.env, stdin=subprocess.DEVNULL, text=True,
+                                            capture_output=True)
+                    starts.append(launch.stdout.startswith("started"))
+                status = self.line(self.check(copy), "taiga-mcp")[1]
+                if all(starts):
+                    self.assertNotIn(status, ("unusable", "missing"), f"{name}: the launcher starts")
+                else:
+                    self.assertIn(status, ("unusable", "missing"), f"{name}: the launcher refuses")
 
     def test_detached_mcp_checkout_is_compared_with_the_default_branch(self):
         copy = self.linked_copy()
@@ -350,7 +422,7 @@ class UpdateCheckTests(unittest.TestCase):
         self.assertIn(f"pinned at {local[:7]} (detached HEAD)", result.stdout)
         self.assertIn(f"git -C {self.mcp} switch main && git -C {self.mcp} pull --ff-only", result.stdout)
 
-    def test_installed_marker_layout_is_pinned_and_not_compared(self):
+    def test_another_projects_pinned_install_is_unusable(self):
         copy = self.linked_copy()
         pinned = self.tmp / "pinned"
         (pinned / "src").mkdir(parents=True)
@@ -359,12 +431,13 @@ class UpdateCheckTests(unittest.TestCase):
         self.env["PYTAIGA_MCP_HOME"] = str(pinned)
 
         result = self.check(copy)
-        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         fields = self.line(result, "taiga-mcp")
-        self.assertEqual(fields[1], "pinned")
+        self.assertEqual(fields[1], "unusable")
         self.assertIn("ec361ec", fields)
-        self.assertIn("not compared", result.stdout)
-        self.assertIn("unset PYTAIGA_MCP_HOME", result.stdout)
+        self.assertIn("another project's pinned installer", result.stdout)
+        self.assertIn("next: unset PYTAIGA_MCP_HOME or set it to a checkout from dv taiga-mcp install",
+                      result.stdout)
 
     def test_unreachable_mcp_origin_still_reports_the_template(self):
         copy = self.linked_copy()
@@ -378,7 +451,7 @@ class UpdateCheckTests(unittest.TestCase):
     def test_needing_action_wins_over_not_compared(self):
         copy = self.linked_copy()
         self.template_commit("later.txt")
-        self.env["PYTAIGA_MCP_HOME"] = "relative/dir"
+        self.git(self.mcp, "remote", "set-url", "origin", str(self.tmp / "gone.git"))
 
         result = self.check(copy)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
