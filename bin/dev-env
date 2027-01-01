@@ -27,6 +27,7 @@ COMMANDS = (
     ("taiga-session --cookie-jar PATH", "write a Pangolin cookie jar for Taiga REST scripts (curl -b PATH)"),
     ("update [options]", "merge the latest template into a template-sync branch"),
     ("update --check [--timeout SECONDS]", "report whether this copy and the Taiga MCP checkout are behind; changes nothing"),
+    ("doctor [--scope S] [--project P]", "read-only report on tools, the Taiga MCP checkout, clients and the Taiga connection"),
 )
 
 
@@ -47,7 +48,7 @@ def main(argv):
     command, rest = argv[0], argv[1:]
     if command in ENVTOOL:
         target, args = SCRIPTS / "envtool", [command, *rest]
-    elif command in ("setup", "setup-taiga-mcp", "taiga-mcp", "taiga-session", *PANGOLIN):
+    elif command in ("setup", "setup-taiga-mcp", "taiga-mcp", "taiga-session", "doctor", *PANGOLIN):
         target, args = SCRIPTS / command, rest
         if command == "taiga-mcp" and rest[:1] == ["install"]:
             target, args = SCRIPTS / "setup-taiga-mcp", rest[1:]

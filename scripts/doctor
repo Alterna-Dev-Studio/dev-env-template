@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""Report on the developer environment and the Taiga connection, changing nothing.
+
+Run as `dv doctor` or `scripts/doctor`. One row per check, in this order:
+
+  tools         git, uv, sops, age-keygen and direnv (codex and claude are optional)
+  launcher      scripts/taiga-mcp in this checkout
+  checkout      the pytaiga-mcp checkout the launcher uses (PYTAIGA_MCP_HOME)
+  taiga-mcp     that checkout's revision against its upstream, as `dv update --check` reports it
+  capabilities  what the checkout supports (workflow, full, Pangolin sessions, share links, cookie jars)
+  template      this copy's template revision, as `dv update --check` reports it
+
+Each failed check prints `next:` lines with the command that fixes it. Doctor never
+changes configuration, the vault, client registrations, the checkout or any stored
+credential, and never prints a secret.
+"""
+import argparse
+import os
+from pathlib import Path
+import runpy
+import sys
+
+ROOT = Path(__file__).resolve().parent.parent
+envtool = runpy.run_path(str(ROOT / "scripts/envtool"))
+setup = runpy.run_path(str(ROOT / "scripts/setup"))
+check = runpy.run_path(str(ROOT / "scripts/update-check"))
+
+DEFAULT_TIMEOUT = 10
+REQUIRED_TOOLS = ("git", "uv", "sops", "age-keygen", "direnv")
+OPTIONAL_TOOLS = ("codex", "claude")
+TOOL_HINTS = {
+    "git": "install git: sudo apt install git (https://git-scm.com/downloads)",
+    "uv": "install uv: https://docs.astral.sh/uv/getting-started/installation/",
+    **setup["TOOLS"],
+}
+# (capability, file under the checkout, text the file must contain or None)
+CAPABILITIES = (
+    ("workflow", "src/server_workflow.py", None),
+    ("full", "src/server_full.py", None),
+    ("pangolin-session", "src/config.py", "PANGOLIN_SESSION_TOKEN"),
+    ("pangolin-share-link", "src/config.py", "PANGOLIN_RESOURCE_TOKEN"),
+    ("cookie-jar", "src/pangolin_cookies.py", None),
+)
+# Exceptions update-check's own main catches; doctor reports them as an unknown row.
+ERRORS = (RuntimeError, OSError, ValueError)
+INDENT = " " * 14
+
+
+class Row:
+    """One check: level is ok, fail or unknown; label defaults to the level."""
+
+    def __init__(self, name, level, summary, notes=(), next=(), label=None):
+        self.name, self.level, self.summary = name, level, summary
+        self.notes, self.next, self.label = list(notes), list(next), label or level
+
+    def lines(self):
+        summary = self.summary.splitlines() or [""]
+        text = [f"{self.name:<13} {self.label:<11} {summary[0]}".rstrip()]
+        text += [" " * 26 + line for line in summary[1:]]
+        text += [f"{INDENT}note: {note}" for note in self.notes]
+        text += [f"{INDENT}next: {command}" for command in self.next]
+        return text
+
+
+class Report:
+    """Prints rows, replacing every value in the scrub set with *** on the way out."""
+
+    def __init__(self, stream=sys.stdout):
+        self.stream, self.rows, self.secrets = stream, [], set()
+
+    def scrub(self, *values):
+        # Very short values would mask ordinary words; they are never printed anyway.
+        self.secrets.update(value for value in values if isinstance(value, str) and len(value) >= 4)
+
+    def clean(self, text):
+        for secret in sorted(self.secrets, key=len, reverse=True):
+            text = text.replace(secret, "***")
+        return text
+
+    def add(self, row):
+        self.rows.append(row)
+        for line in row.lines():
+            print(self.clean(line), file=self.stream, flush=True)
+        return row
+
+    def exit_code(self):
+        levels = {row.level for row in self.rows}
+        return 1 if "fail" in levels else 3 if "unknown" in levels else 0
+
+
+def failure(error):
+    """An exception as `<Class>: <message>`, with URL credentials removed and no traceback."""
+    return f"{type(error).__name__}: {check['redact'](str(error))}"
+
+
+def level_of(status):
+    if status in check["NEEDS_ACTION"]:
+        return "fail"
+    if status in ("current", "ahead"):
+        return "ok"
+    return "unknown"
+
+
+def check_tools():
+    found = {name: envtool["locate"](name) for name in REQUIRED_TOOLS + OPTIONAL_TOOLS}
+    missing = [name for name in REQUIRED_TOOLS if not found[name]]
+    optional = [name if found[name] else f"{name} absent" for name in OPTIONAL_TOOLS]
+    present = ", ".join(name for name in REQUIRED_TOOLS if found[name]) or "none"
+    if missing:
+        return Row("tools", "fail", f"missing {', '.join(missing)} (found {present}); {', '.join(optional)}",
+                   next=[f"{name}: {TOOL_HINTS[name]}" for name in missing])
+    return Row("tools", "ok", f"{present}; {', '.join(optional)}")
+
+
+def check_launcher():
+    launcher = ROOT / "scripts/taiga-mcp"
+    if launcher.is_file() and os.access(launcher, os.X_OK):
+        return Row("launcher", "ok", str(launcher))
+    return Row("launcher", "fail", f"{launcher} is missing or not executable",
+               next=[f"git -C {ROOT} checkout -- scripts/taiga-mcp && chmod +x {launcher}"])
+
+
+def run_update_check(name, function, *args, **kwargs):
+    """(result dict, None) or (None, unknown Row) when the check raised."""
+    try:
+        return function(*args, **kwargs), None
+    except ERRORS as error:
+        return None, Row(name, "unknown", failure(error))
+
+
+def check_checkout(result):
+    if result["status"] in ("missing", "unusable"):
+        return Row("checkout", "fail", result["path"], result["notes"], result["next"])
+    return Row("checkout", "ok", f"{result['path']} (.venv present)")
+
+
+def check_revision(result):
+    if result["status"] in ("missing", "unusable"):
+        return Row("taiga-mcp", "fail", "", ["see the checkout row"], label=result["status"])
+    describe = check["describe"]
+    summary = (f"local {describe(result['local'], result.get('local_version'))}  "
+               f"remote {describe(result['remote'], result.get('remote_version'))}  "
+               f"{result['upstream']}  {result['path']}")
+    return Row("taiga-mcp", level_of(result["status"]), summary, result["notes"], result["next"],
+               label=result["status"])
+
+
+def capabilities(home):
+    """The capability names the checkout's files show, probed without starting anything."""
+    found = []
+    for name, relative, needle in CAPABILITIES:
+        path = home / relative
+        try:
+            if path.is_file() and (needle is None or needle in path.read_text(errors="replace")):
+                found.append(name)
+        except OSError:
+            pass
+    return found
+
+
+def check_capabilities(result):
+    home = Path(result["path"])
+    if not home.is_absolute() or not home.is_dir():
+        return Row("capabilities", "unknown", f"not run: no checkout at {home}")
+    found = capabilities(home)
+    return Row("capabilities", "ok", ", ".join(found) or "none")
+
+
+def check_template(timeout):
+    result, error = run_update_check("template", check["check_template"], ROOT, timeout=timeout)
+    if error:
+        return error
+    short = check["short"]
+    return Row("template", level_of(result["status"]),
+               f"local {short(result['local'])}  remote {short(result['remote'])}  {result['upstream']}",
+               result["notes"], result["next"], label=result["status"])
+
+
+def parse(argv):
+    parser = argparse.ArgumentParser(
+        prog="doctor", description=__doc__.split("\n\n")[0],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="\n\n".join(__doc__.split("\n\n")[1:]) +
+               "\n\nExit codes: 0 every check is ok, 1 at least one check fails, 2 usage error,"
+               " 3 nothing fails but at least one check could not be determined.")
+    parser.add_argument("--scope", help="vault scope the launcher would use (profile or project/<name>);"
+                                        " default: the environment, else profile")
+    parser.add_argument("--project", metavar="SLUG|ID|URL",
+                        help="look up this Taiga project through the connection and the MCP server")
+    parser.add_argument("--timeout", type=check["seconds"], default=DEFAULT_TIMEOUT, metavar="SECONDS",
+                        help="bound every wait: each git command, HTTP request, DNS query, the"
+                             f" taiga-session run and each MCP response (default: {DEFAULT_TIMEOUT})")
+    parser.add_argument("--proxy-address", metavar="ADDR[:PORT]",
+                        help="the Pangolin proxy's public address, instead of asking public DNS")
+    parser.add_argument("--resolver", metavar="URL|none",
+                        help="DNS-over-HTTPS JSON resolver for the public address, or none to skip it"
+                             " (default: Cloudflare, then Google)")
+    args = parser.parse_args(argv)
+    if args.scope is not None and not envtool["SCOPE"].fullmatch(args.scope):
+        parser.error(f"--scope must be {envtool['SCOPE_HELP']}, not {args.scope!r}")
+    return args
+
+
+def main(argv=None):
+    args = parse(argv)
+    report = Report()
+    report.add(check_tools())
+    report.add(check_launcher())
+    mcp, error = run_update_check("checkout", check["check_taiga_mcp"], timeout=args.timeout)
+    if error:
+        report.add(error)
+        report.add(Row("taiga-mcp", "unknown", error.summary))
+        report.add(Row("capabilities", "unknown", "not run: the checkout could not be checked"))
+    else:
+        report.add(check_checkout(mcp))
+        report.add(check_revision(mcp))
+        report.add(check_capabilities(mcp))
+    report.add(check_template(args.timeout))
+    return report.exit_code()
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("doctor: cancelled", file=sys.stderr)
+        sys.exit(130)
