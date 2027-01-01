@@ -8,10 +8,13 @@ Run with: python3 -m unittest discover -s tests
 import hashlib
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -400,6 +403,112 @@ class UpdateCheckTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.line(result, "taiga-mcp")[1], "current")
         self.assertIn("uncommitted changes in the checkout", result.stdout)
+
+    def hanging_remote(self):
+        """An ext:: URL whose command records its pid and never answers, so git waits on it."""
+        pidfile = self.tmp / "hang.pid"
+        script = self.tmp / "hang"
+        script.write_text(f"#!/bin/sh\necho $$ > {pidfile}\nexec sleep 60\n")
+        script.chmod(0o755)
+        self.env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="protocol.ext.allow",
+                        GIT_CONFIG_VALUE_0="always")
+        return f"ext::{script}", pidfile
+
+    def assert_stopped(self, pidfile):
+        """The hanging transport was killed along with git, not left running."""
+        pid = int(pidfile.read_text())
+        for _ in range(50):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.1)
+        os.kill(pid, 9)
+        self.fail(f"the transport process {pid} outlived the timeout")
+
+    def test_hanging_template_remote_is_unavailable_after_the_timeout(self):
+        copy = self.copy_from_template()
+        url, pidfile = self.hanging_remote()
+
+        started = time.monotonic()
+        result = self.check(copy, "--url", url, "--timeout", "1")
+        elapsed = time.monotonic() - started
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertEqual(self.line(result, "template")[1], "unavailable")
+        self.assertIn(f"fetching {url} timed out after 1 s", result.stdout)
+        self.assertLess(elapsed, 15)
+        self.assert_stopped(pidfile)
+
+    def test_hanging_mcp_remote_is_unavailable_after_the_timeout(self):
+        copy = self.linked_copy()
+        url, pidfile = self.hanging_remote()
+        self.git(self.mcp, "remote", "set-url", "origin", url)
+
+        for detach, message in ((False, f"fetching {url} timed out after 1 s"),
+                                (True, f"reading {url} timed out after 1 s")):
+            if detach:
+                self.git(self.mcp, "checkout", "-q", "--detach")
+            pidfile.unlink(missing_ok=True)
+            started = time.monotonic()
+            result = self.check(copy, "--timeout", "1")
+            elapsed = time.monotonic() - started
+            self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+            self.assertEqual(self.line(result, "template")[1], "current")
+            self.assertEqual(self.line(result, "taiga-mcp")[1], "unavailable")
+            self.assertIn(message, result.stdout)
+            self.assertLess(elapsed, 15)
+            self.assert_stopped(pidfile)
+
+    def test_bad_timeouts_are_usage_errors(self):
+        copy = self.copy_from_template()
+        for value in ("0", "-1", "abc", "nan", "inf", ""):
+            result = self.check(copy, "--timeout", value)
+            self.assertEqual(result.returncode, 2, f"--timeout {value!r}: {result.stdout}{result.stderr}")
+            self.assertIn("--timeout", result.stderr)
+        self.assertEqual(self.check(copy, "--timeout").returncode, 2)
+        result = subprocess.run([str(copy / "scripts/update-from-template"), "--timeout", "5"],
+                                cwd=copy, env=self.env, stdin=subprocess.DEVNULL, text=True,
+                                capture_output=True)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("--timeout", result.stderr)
+
+        result = subprocess.run([str(ROOT / "scripts/update-from-template"), "--help"], env=self.env,
+                                text=True, capture_output=True)
+        self.assertIn("--timeout SECONDS", result.stdout)
+        result = subprocess.run([str(ROOT / "scripts/update-check"), "--help"], env=self.env,
+                                text=True, capture_output=True)
+        self.assertIn("--timeout SECONDS", result.stdout)
+
+    def test_the_timeout_reaches_every_git_call(self):
+        """check_template() and check_taiga_mcp() give each git command the caller's timeout."""
+        copy = self.linked_copy()
+        self.template_commit("later.txt")
+        self.fork_commit("uv.lock", "lock 2\n")
+        (self.mcp / "dirty.txt").write_text("dirty\n")
+        module = runpy.run_path(str(ROOT / "scripts/update-check"))
+        real = subprocess.Popen
+        calls = []
+
+        class Recording(real):
+            def communicate(self, *args, **kwargs):
+                if self.args[:1] == ["git"]:
+                    calls.append((self.args, kwargs.get("timeout")))
+                return super().communicate(*args, **kwargs)
+
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+                mock.patch.object(subprocess, "Popen", Recording):
+            for timeout, expected in ((7, 7), (None, 60)):
+                calls.clear()
+                extra = {} if timeout is None else {"timeout": timeout}
+                template = module["check_template"](copy, str(self.template), **extra)
+                self.assertEqual(template["status"], "behind")
+                mcp = module["check_taiga_mcp"](self.mcp, **extra)
+                self.assertEqual(mcp["status"], "behind")
+                self.assertIn("uncommitted changes in the checkout", mcp["notes"])
+                fetches = [args for args, _ in calls if "fetch" in args]
+                self.assertEqual(len(fetches), 2, "one fetch per component")
+                self.assertEqual({seconds for _, seconds in calls}, {expected},
+                                 [(args, seconds) for args, seconds in calls if seconds != expected])
 
     def test_changed_uv_lock_is_noted(self):
         copy = self.linked_copy()

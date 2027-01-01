@@ -53,8 +53,14 @@ add a note and don't change the status.
 `dv taiga-mcp install` alone doesn't move the checkout to a newer commit; it only syncs the
 virtual environment for the commit you have. Pull first, then install.
 
-Exit codes: 0 everything current (or ahead), 1 something needs action, 2 usage error, 3
-nothing needs action but something couldn't be compared.
+Each Git command the check runs, including the fetch and the `ls-remote` that finds origin's
+default branch, is stopped after 60 seconds together with any `ssh` it started. A remote that
+doesn't answer in time is reported as `unavailable` with a `timed out after N s` note. Pass
+`--timeout SECONDS` (any positive number) to change the limit.
+
+Exit codes: 0 everything current (or ahead), 1 something needs action, 2 usage error
+(including a `--timeout` that isn't a positive number), 3 nothing needs action but something
+couldn't be compared.
 
 ## Launch
 

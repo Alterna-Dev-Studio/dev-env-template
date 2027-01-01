@@ -7,16 +7,23 @@ the pytaiga-mcp checkout the launcher uses (PYTAIGA_MCP_HOME, default
 fetched into a temporary repository that borrows the checkout's objects, so the
 checkout's refs, FETCH_HEAD, index and config stay exactly as they were.
 
+Every git command, including each network fetch, is stopped after --timeout
+seconds (default 60) together with any transport it started; a remote that
+does not answer in time is reported as unavailable.
+
 Exit codes: 0 every component is current (or ahead), 1 at least one needs action,
 2 usage error, 3 nothing needs action but a component could not be compared.
 
-Other scripts reuse check_template() and check_taiga_mcp() through runpy.run_path().
+Other scripts reuse check_template() and check_taiga_mcp() through runpy.run_path();
+both take a `timeout` in seconds that applies to each git command they run.
 """
 import argparse
 import contextlib
+import math
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -24,7 +31,7 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_TEMPLATE_URL = "https://github.com/Alterna-Dev-Studio/dev-env-template.git"
-FETCH_TIMEOUT = 60
+DEFAULT_TIMEOUT = 60
 MCP_FILES = ("pyproject.toml", "uv.lock", "src/server_workflow.py", "src/server_full.py")
 NEEDS_ACTION = {"behind", "diverged", "unlinked", "missing"}
 NOT_COMPARED = {"unavailable", "pinned"}
@@ -34,16 +41,33 @@ class Unavailable(Exception):
     """The upstream could not be reached or read."""
 
 
-def git(repo, *args, git_dir=None, timeout=None):
-    """Run git read-only: --no-optional-locks keeps `status` from rewriting the index."""
+class TimedOut(Unavailable):
+    """A git command ran past its timeout and was stopped."""
+
+
+def git(repo, *args, git_dir=None, timeout=DEFAULT_TIMEOUT):
+    """Run git read-only: --no-optional-locks keeps `status` from rewriting the index.
+
+    git runs in its own session so that, on timeout, the whole process group is
+    killed: an ssh or ext:: transport it started would otherwise keep running.
+    """
     where = ["--git-dir", str(git_dir)] if git_dir else ["-C", str(repo)]
-    return subprocess.run(["git", "--no-optional-locks", *where, *args], cwd=repo,
-                          env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-                          capture_output=True, text=True, timeout=timeout)
+    command = ["git", "--no-optional-locks", *where, *args]
+    with subprocess.Popen(command, cwd=repo, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, start_new_session=True) as process:
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            process.communicate()
+            raise TimedOut(f"git {args[0]} timed out after {timeout:g} s") from None
+    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
-def output(repo, *args, git_dir=None):
-    result = git(repo, *args, git_dir=git_dir)
+def output(repo, *args, git_dir=None, timeout=DEFAULT_TIMEOUT):
+    result = git(repo, *args, git_dir=git_dir, timeout=timeout)
     return result.stdout.strip() if result.returncode == 0 else None
 
 
@@ -64,42 +88,44 @@ def first_line(text):
 
 
 @contextlib.contextmanager
-def upstream_commit(repo, url, ref):
+def upstream_commit(repo, url, ref, timeout=DEFAULT_TIMEOUT):
     """Yield (tmp_git_dir, sha) for `ref` at `url` without fetching into `repo`.
 
     The temporary bare repository lists repo's objects as an alternate, so the
     repo's own commits are visible there and only missing objects are fetched.
     """
-    common = output(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    common = output(repo, "rev-parse", "--path-format=absolute", "--git-common-dir", timeout=timeout)
     if common is None:
         raise Unavailable(f"{repo} is not a Git checkout")
     with tempfile.TemporaryDirectory(prefix="update-check-") as tmp:
-        init = git(repo, "init", "-q", "--bare", tmp)
+        init = git(repo, "init", "-q", "--bare", tmp, timeout=timeout)
         if init.returncode:
             raise Unavailable(first_line(init.stderr))
         (Path(tmp) / "objects/info/alternates").write_text(str(Path(common) / "objects") + "\n")
         try:
-            fetch = git(repo, "fetch", "--quiet", "--no-tags", url, ref, git_dir=tmp, timeout=FETCH_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            raise Unavailable(f"fetching {redact(url)} timed out after {FETCH_TIMEOUT} s") from None
+            fetch = git(repo, "fetch", "--quiet", "--no-tags", url, ref, git_dir=tmp, timeout=timeout)
+        except TimedOut:
+            raise TimedOut(f"fetching {redact(url)} timed out after {timeout:g} s") from None
         if fetch.returncode:
             raise Unavailable(first_line(fetch.stderr))
-        yield tmp, output(repo, "rev-parse", "FETCH_HEAD", git_dir=tmp)
+        yield tmp, output(repo, "rev-parse", "FETCH_HEAD", git_dir=tmp, timeout=timeout)
 
 
-def is_ancestor(repo, tmp, older, newer):
-    return git(repo, "merge-base", "--is-ancestor", older, newer, git_dir=tmp).returncode == 0
+def is_ancestor(repo, tmp, older, newer, timeout=DEFAULT_TIMEOUT):
+    return git(repo, "merge-base", "--is-ancestor", older, newer, git_dir=tmp,
+               timeout=timeout).returncode == 0
 
 
-def relation(repo, tmp, local, remote):
+def relation(repo, tmp, local, remote, timeout=DEFAULT_TIMEOUT):
     """(status, commits only local, commits only remote) for two commits."""
-    counts = output(repo, "rev-list", "--left-right", "--count", f"{local}...{remote}", git_dir=tmp)
+    counts = output(repo, "rev-list", "--left-right", "--count", f"{local}...{remote}", git_dir=tmp,
+                    timeout=timeout)
     ahead, behind = (int(n) for n in counts.split()) if counts else (0, 0)
     if local == remote:
         return "current", 0, 0
-    if is_ancestor(repo, tmp, local, remote):
+    if is_ancestor(repo, tmp, local, remote, timeout):
         return "behind", ahead, behind
-    if is_ancestor(repo, tmp, remote, local):
+    if is_ancestor(repo, tmp, remote, local, timeout):
         return "ahead", ahead, behind
     return "diverged", ahead, behind
 
@@ -108,40 +134,53 @@ def plural(count, noun):
     return f"{count} {noun}{'' if count == 1 else 's'}"
 
 
-def template_url(repo, url=None):
+def template_url(repo, url=None, timeout=DEFAULT_TIMEOUT):
     """Same precedence as update-from-template: --url, the template remote, the env, the default."""
-    return (url or output(repo, "remote", "get-url", "template")
+    return (url or output(repo, "remote", "get-url", "template", timeout=timeout)
             or os.environ.get("DEV_ENV_TEMPLATE_URL") or DEFAULT_TEMPLATE_URL)
 
 
-def tree_match(repo, tmp, head, remote):
+def tree_match(repo, tmp, head, remote, timeout=DEFAULT_TIMEOUT):
     """The template commit whose tree equals one of this copy's root commits, as the merge does."""
-    roots = output(repo, "rev-list", "--max-parents=0", head, git_dir=tmp) or ""
-    trees = {output(repo, "rev-parse", f"{root}^{{tree}}", git_dir=tmp) for root in roots.split()}
-    for line in (output(repo, "log", "--format=%H %T", remote, git_dir=tmp) or "").splitlines():
+    roots = output(repo, "rev-list", "--max-parents=0", head, git_dir=tmp, timeout=timeout) or ""
+    trees = {output(repo, "rev-parse", f"{root}^{{tree}}", git_dir=tmp, timeout=timeout)
+             for root in roots.split()}
+    for line in (output(repo, "log", "--format=%H %T", remote, git_dir=tmp, timeout=timeout) or "").splitlines():
         commit, tree = line.split()
         if tree in trees:
             return commit
     return None
 
 
-def check_template(repo=ROOT, url=None, ref="main"):
-    """Compare the template revision incorporated into `repo` with the template upstream."""
-    repo = Path(repo)
-    url = template_url(repo, url)
-    result = {"component": "template", "status": "unavailable", "local": None, "remote": None,
-              "upstream": f"{redact(url)} {ref}", "notes": [], "next": []}
-    head = output(repo, "rev-parse", "--verify", "-q", "HEAD")
-    if head is None:
-        result["notes"].append(f"{repo} has no commits or is not a Git checkout")
-        return result
-    origin = output(repo, "remote", "get-url", "origin")
-    itself = bool(origin) and repo_id(origin) in (repo_id(url), repo_id(DEFAULT_TEMPLATE_URL))
+def dirty(repo, timeout=DEFAULT_TIMEOUT):
+    """True when `repo` has uncommitted changes, None when git could not say in time."""
     try:
-        with upstream_commit(repo, url, ref) as (tmp, remote):
+        return bool(output(repo, "status", "--porcelain", timeout=timeout))
+    except TimedOut:
+        return None
+
+
+def check_template(repo=ROOT, url=None, ref="main", timeout=DEFAULT_TIMEOUT):
+    """Compare the template revision incorporated into `repo` with the template upstream.
+
+    `timeout` is the number of seconds each git command, including the fetch, may take.
+    """
+    repo = Path(repo)
+    result = {"component": "template", "status": "unavailable", "local": None, "remote": None,
+              "upstream": f"{redact(url or DEFAULT_TEMPLATE_URL)} {ref}", "notes": [], "next": []}
+    try:
+        url = template_url(repo, url, timeout)
+        result["upstream"] = f"{redact(url)} {ref}"
+        head = output(repo, "rev-parse", "--verify", "-q", "HEAD", timeout=timeout)
+        if head is None:
+            result["notes"].append(f"{repo} has no commits or is not a Git checkout")
+            return result
+        origin = output(repo, "remote", "get-url", "origin", timeout=timeout)
+        itself = bool(origin) and repo_id(origin) in (repo_id(url), repo_id(DEFAULT_TEMPLATE_URL))
+        with upstream_commit(repo, url, ref, timeout) as (tmp, remote):
             result["remote"] = remote
             if itself:
-                status, ahead, behind = relation(repo, tmp, head, remote)
+                status, ahead, behind = relation(repo, tmp, head, remote, timeout)
                 result.update(status=status, local=head)
                 result["notes"].append("this checkout is the template")
                 if status == "behind":
@@ -153,20 +192,22 @@ def check_template(repo=ROOT, url=None, ref="main"):
                     result["notes"].append(f"{plural(ahead, 'local commit')} and"
                                            f" {plural(behind, 'upstream commit')} differ")
                     result["next"].append("git pull, then reconcile the differences by hand")
-            elif (base := output(repo, "merge-base", head, remote, git_dir=tmp)) is not None:
+            elif (base := output(repo, "merge-base", head, remote, git_dir=tmp, timeout=timeout)) is not None:
                 result["local"] = base
-                if is_ancestor(repo, tmp, remote, head):
+                if is_ancestor(repo, tmp, remote, head, timeout):
                     result["status"] = "current"
                 else:
-                    count = int(output(repo, "rev-list", "--count", f"{head}..{remote}", git_dir=tmp))
+                    count = int(output(repo, "rev-list", "--count", f"{head}..{remote}", git_dir=tmp,
+                                       timeout=timeout))
                     result["status"] = "behind"
                     result["notes"].append(plural(count, "template commit") + " to merge")
                     result["next"].append("dv update")
             else:
                 result["status"] = "unlinked"
-                start = tree_match(repo, tmp, head, remote)
+                start = tree_match(repo, tmp, head, remote, timeout)
                 if start:
-                    count = int(output(repo, "rev-list", "--count", f"{start}..{remote}", git_dir=tmp))
+                    count = int(output(repo, "rev-list", "--count", f"{start}..{remote}", git_dir=tmp,
+                                       timeout=timeout))
                     result["local"] = start
                     result["notes"].append(f"this copy started from template commit {start[:7]} (same files);"
                                            " the first dv update links the histories;"
@@ -176,9 +217,11 @@ def check_template(repo=ROOT, url=None, ref="main"):
                     result["notes"].append("no template commit matches this copy's first commit")
                     result["next"].append("dv update --base COMMIT")
     except Unavailable as error:
+        result["status"] = "unavailable"
         result["notes"].append(str(error))
-        result["next"].append("check the URL/network, or pass --url")
-    if output(repo, "status", "--porcelain"):
+        result["next"].append("check the URL/network, pass --url, or allow more time with --timeout"
+                              if isinstance(error, TimedOut) else "check the URL/network, or pass --url")
+    if dirty(repo, timeout):
         result["notes"].append("uncommitted changes; dv update needs a clean tree")
     return result
 
@@ -190,12 +233,12 @@ def mcp_version(text):
         return None
 
 
-def default_branch(home, url):
+def default_branch(home, url, timeout=DEFAULT_TIMEOUT):
     """The branch a remote's HEAD points at, from ls-remote --symref."""
     try:
-        listing = git(home, "ls-remote", "--symref", url, "HEAD", timeout=FETCH_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        raise Unavailable(f"reading {redact(url)} timed out after {FETCH_TIMEOUT} s") from None
+        listing = git(home, "ls-remote", "--symref", url, "HEAD", timeout=timeout)
+    except TimedOut:
+        raise TimedOut(f"reading {redact(url)} timed out after {timeout:g} s") from None
     if listing.returncode:
         raise Unavailable(first_line(listing.stderr))
     match = re.search(r"^ref: refs/heads/(\S+)\tHEAD$", listing.stdout, re.MULTILINE)
@@ -204,8 +247,11 @@ def default_branch(home, url):
     return match.group(1)
 
 
-def check_taiga_mcp(home=None):
-    """Compare the pytaiga-mcp checkout the launcher uses with its configured upstream."""
+def check_taiga_mcp(home=None, timeout=DEFAULT_TIMEOUT):
+    """Compare the pytaiga-mcp checkout the launcher uses with its configured upstream.
+
+    `timeout` is the number of seconds each git command, including the fetch, may take.
+    """
     home = Path(home or os.environ.get("PYTAIGA_MCP_HOME") or Path.home() / "work/utils/pytaiga-mcp").expanduser()
     result = {"component": "taiga-mcp", "status": "unavailable", "local": None, "remote": None,
               "upstream": "-", "path": str(home), "notes": [], "next": []}
@@ -229,36 +275,37 @@ def check_taiga_mcp(home=None):
     if any(not (home / name).is_file() for name in MCP_FILES):
         result["notes"].append(f"{home} is not a pytaiga-mcp checkout")
         return result
-    if output(home, "rev-parse", "--is-inside-work-tree") != "true":
-        result["notes"].append(f"{home} is not a Git checkout")
-        return result
-
-    local = output(home, "rev-parse", "HEAD")
-    result["local"] = local
-    result["local_version"] = mcp_version((home / "pyproject.toml").read_text())
-    branch = output(home, "symbolic-ref", "-q", "--short", "HEAD")
-    detached = branch is None
     try:
-        if branch and output(home, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"):
-            remote_name = output(home, "config", f"branch.{branch}.remote")
-            ref = re.sub(r"^refs/heads/", "", output(home, "config", f"branch.{branch}.merge") or "")
+        if output(home, "rev-parse", "--is-inside-work-tree", timeout=timeout) != "true":
+            result["notes"].append(f"{home} is not a Git checkout")
+            return result
+        local = output(home, "rev-parse", "HEAD", timeout=timeout)
+        result["local"] = local
+        result["local_version"] = mcp_version((home / "pyproject.toml").read_text())
+        branch = output(home, "symbolic-ref", "-q", "--short", "HEAD", timeout=timeout)
+        detached = branch is None
+        if branch and output(home, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}",
+                             timeout=timeout):
+            remote_name = output(home, "config", f"branch.{branch}.remote", timeout=timeout)
+            ref = re.sub(r"^refs/heads/", "",
+                         output(home, "config", f"branch.{branch}.merge", timeout=timeout) or "")
         else:
             remote_name = "origin"
             ref = None
-        url = output(home, "remote", "get-url", remote_name)
+        url = output(home, "remote", "get-url", remote_name, timeout=timeout)
         if url is None:
             raise Unavailable(f"the checkout has no {remote_name} remote")
         if ref is None:
-            ref = default_branch(home, url)
+            ref = default_branch(home, url, timeout)
             result["notes"].append(f"pinned at {short(local)} (detached HEAD)" if detached
                                    else f"branch {branch} has no upstream; compared with origin/{ref}")
         upstream = f"{remote_name}/{ref}"
         result["upstream"] = upstream
-        with upstream_commit(home, url, ref) as (tmp, remote):
+        with upstream_commit(home, url, ref, timeout) as (tmp, remote):
             result["remote"] = remote
-            shown = git(home, "show", f"{remote}:pyproject.toml", git_dir=tmp)
+            shown = git(home, "show", f"{remote}:pyproject.toml", git_dir=tmp, timeout=timeout)
             result["remote_version"] = mcp_version(shown.stdout) if shown.returncode == 0 else None
-            status, ahead, behind = relation(home, tmp, local, remote)
+            status, ahead, behind = relation(home, tmp, local, remote, timeout)
             result["status"] = status
             versions = {result["local_version"], result["remote_version"]}
             if status != "current" and len(versions) == 1 and None not in versions:
@@ -270,7 +317,8 @@ def check_taiga_mcp(home=None):
                 result["notes"].append(plural(ahead, "local commit") + f" not in {upstream}")
             elif status == "diverged":
                 result["notes"].append(f"{plural(ahead, 'local commit')} and {plural(behind, 'upstream commit')}")
-            if git(home, "diff", "--quiet", local, remote, "--", "uv.lock", git_dir=tmp).returncode == 1:
+            if git(home, "diff", "--quiet", local, remote, "--", "uv.lock", git_dir=tmp,
+                   timeout=timeout).returncode == 1:
                 result["notes"].append("uv.lock differs; dependencies need a sync after updating")
             if status == "behind":
                 pull = f"git -C {home} pull --ff-only && dv taiga-mcp install"
@@ -283,7 +331,9 @@ def check_taiga_mcp(home=None):
     except Unavailable as error:
         result["status"] = "unavailable"
         result["notes"].append(str(error))
-    if output(home, "status", "--porcelain"):
+        if isinstance(error, TimedOut):
+            result["next"].append("check the network, or allow more time with --timeout")
+    if dirty(home, timeout):
         result["notes"].append("uncommitted changes in the checkout")
     return result
 
@@ -317,6 +367,17 @@ def exit_code(results):
     return 0
 
 
+def seconds(text):
+    """argparse type for --timeout: a finite number of seconds greater than zero."""
+    try:
+        value = float(text)
+    except ValueError:
+        value = math.nan
+    if not (math.isfinite(value) and value > 0):
+        raise argparse.ArgumentTypeError(f"must be a positive number of seconds, not {text!r}")
+    return value
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="update-check", description=__doc__.split("\n\n")[0],
                                      epilog="Exit codes: 0 current, 1 action needed, 2 usage,"
@@ -324,8 +385,11 @@ def main(argv=None):
     parser.add_argument("--url", help="template repository (default: the template remote,"
                                       " then $DEV_ENV_TEMPLATE_URL, then the public template)")
     parser.add_argument("--ref", default="main", help="template branch or tag (default: main)")
+    parser.add_argument("--timeout", type=seconds, default=DEFAULT_TIMEOUT, metavar="SECONDS",
+                        help="stop each git command, including each fetch, after SECONDS"
+                             f" and report the component unavailable (default: {DEFAULT_TIMEOUT})")
     args = parser.parse_args(argv)
-    results = [check_template(ROOT, args.url, args.ref), check_taiga_mcp()]
+    results = [check_template(ROOT, args.url, args.ref, args.timeout), check_taiga_mcp(timeout=args.timeout)]
     print("\n".join(format_result(result) for result in results))
     return exit_code(results)
 

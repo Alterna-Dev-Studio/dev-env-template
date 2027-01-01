@@ -5,7 +5,7 @@ set -euo pipefail
 
 usage() {
     cat <<'EOF'
-usage: update-from-template [--url URL] [--ref REF] [--base COMMIT | --check]
+usage: update-from-template [--url URL] [--ref REF] [--base COMMIT | --check [--timeout SECONDS]]
 
 Fetch the template into a `template` remote and merge it into a new
 `template-sync` branch made from the current branch. Nothing is pushed.
@@ -18,6 +18,10 @@ Fetch the template into a `template` remote and merge it into a new
                  matches this copy's first commit
   --check        report whether this copy and the Taiga MCP checkout are behind
                  their upstreams; changes nothing
+  --timeout SECONDS
+                 with --check: stop each git command, including each fetch,
+                 after SECONDS (a positive number; default 60) and report that
+                 component as unavailable
 
 After the first sync the histories are linked and later syncs are ordinary merges.
 
@@ -32,22 +36,31 @@ url_given=""
 ref="main"
 base=""
 check=""
+timeout=""
+timeout_given=""
 while [ $# -gt 0 ]; do
     case $1 in
         --url) [ $# -ge 2 ] || die "--url needs a value"; url="$2"; url_given=1; shift 2 ;;
         --ref) [ $# -ge 2 ] || die "--ref needs a value"; ref="$2"; shift 2 ;;
         --base) [ $# -ge 2 ] || die "--base needs a value"; base="$2"; shift 2 ;;
         --check) check=1; shift ;;
+        --timeout) [ $# -ge 2 ] || { echo "update-from-template: --timeout needs a value" >&2; usage >&2; exit 2; }
+                   timeout="$2"; timeout_given=1; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; exit 2 ;;
     esac
 done
+
+[ -z "$timeout_given" ] || [ -n "$check" ] ||
+    { echo "update-from-template: --timeout only applies to --check" >&2; usage >&2; exit 2; }
 
 # The check is read-only, so it runs before the refusals below and works on a dirty tree.
 if [ -n "$check" ]; then
     [ -z "$base" ] || { usage >&2; exit 2; }
     args=(--ref "$ref")
     [ -z "$url_given" ] || args+=(--url "$url")
+    # update-check validates the value and exits 2 on a bad one; the = form passes "" and "-1" intact.
+    [ -z "$timeout_given" ] || args+=("--timeout=$timeout")
     exec "$(dirname -- "${BASH_SOURCE[0]}")/update-check" "${args[@]}"
 fi
 
