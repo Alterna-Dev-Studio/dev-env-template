@@ -41,6 +41,8 @@ class UpdateCheckTests(unittest.TestCase):
         (self.template / "README.md").write_text("one\ntwo\nthree\n")
         self.commit(self.template, "initial")
         self.watched = []
+        # A current Taiga MCP checkout, so template tests isolate the template's exit code.
+        self.mcp = self.make_fork()
 
     def git(self, repo, *args, check=True):
         result = subprocess.run(["git", *args], cwd=repo, env=self.env, text=True, capture_output=True)
@@ -56,6 +58,31 @@ class UpdateCheckTests(unittest.TestCase):
         (self.template / name).write_text(name + "\n")
         self.commit(self.template, "add " + name)
         return self.git(self.template, "rev-parse", "HEAD")
+
+    def make_fork(self):
+        """A bare pytaiga-mcp fork and a clone of it at PYTAIGA_MCP_HOME, both on main."""
+        self.fork = self.tmp / "fork.git"
+        self.git(self.tmp, "init", "-q", "--bare", "-b", "main", str(self.fork))
+        self.seed = self.tmp / "seed"
+        (self.seed / "src").mkdir(parents=True)
+        (self.seed / "pyproject.toml").write_text('[project]\nname = "pytaiga-mcp"\nversion = "2.1.6"\n')
+        (self.seed / "uv.lock").write_text("lock 1\n")
+        (self.seed / "src/server_workflow.py").write_text("workflow\n")
+        (self.seed / "src/server_full.py").write_text("full\n")
+        self.git(self.seed, "init", "-q", "-b", "main")
+        self.commit(self.seed, "fork start")
+        self.git(self.seed, "push", "-q", str(self.fork), "main")
+        mcp = self.tmp / "mcp"
+        self.git(self.tmp, "clone", "-q", str(self.fork), str(mcp))
+        self.env["PYTAIGA_MCP_HOME"] = str(mcp)
+        self.watched.append(mcp)
+        return mcp
+
+    def fork_commit(self, name, text):
+        (self.seed / name).write_text(text)
+        self.commit(self.seed, "change " + name)
+        self.git(self.seed, "push", "-q", str(self.fork), "main")
+        return self.git(self.seed, "rev-parse", "HEAD")
 
     def copy_from_template(self):
         """What `gh repo create --template` makes: the template's files in a fresh history."""
@@ -232,6 +259,155 @@ class UpdateCheckTests(unittest.TestCase):
         result = self.check(self.template, "--url", str(upstream))
         self.assertEqual(self.line(result, "template")[1], "diverged", result.stdout)
         self.assertEqual(result.returncode, 1)
+
+    def test_mcp_same_version_different_commits_is_behind(self):
+        copy = self.linked_copy()
+        local = self.git(self.mcp, "rev-parse", "HEAD")
+        remote = self.fork_commit("src/server_full.py", "full with a fix\n")
+
+        result = self.check(copy)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(self.line(result, "template")[1], "current")
+        self.assertEqual(self.line(result, "taiga-mcp")[1], "behind")
+        self.assertIn(f"local {local[:7]} (2.1.6)  remote {remote[:7]} (2.1.6)  origin/main  {self.mcp}",
+                      result.stdout)
+        self.assertIn("same version 2.1.6, different commits", result.stdout)
+        self.assertIn(f"next: git -C {self.mcp} pull --ff-only && dv taiga-mcp install", result.stdout)
+        self.assertIn("restart Claude Code / Codex", result.stdout)
+        self.assertNotIn("uv.lock differs", result.stdout)
+
+    def test_mcp_ahead_exits_0_and_diverged_exits_1(self):
+        copy = self.linked_copy()
+        (self.mcp / "local.txt").write_text("mine\n")
+        self.commit(self.mcp, "local change")
+
+        result = self.check(copy)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.line(result, "taiga-mcp")[1], "ahead")
+
+        self.fork_commit("src/server_full.py", "upstream change\n")
+        result = self.check(copy)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(self.line(result, "taiga-mcp")[1], "diverged")
+        self.assertIn("reconcile them by hand", result.stdout)
+
+    def test_mcp_path_resolution_matches_the_launcher(self):
+        copy = self.linked_copy()
+        default = self.tmp / "work/utils/pytaiga-mcp"
+        default.parent.mkdir(parents=True)
+        self.git(self.tmp, "clone", "-q", str(self.fork), str(default))
+        self.watched.append(default)
+        del self.env["PYTAIGA_MCP_HOME"]
+        result = self.check(copy)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.line(result, "taiga-mcp")[1], "current")
+        self.assertIn(str(default), self.line(result, "taiga-mcp"))
+
+        self.env["PYTAIGA_MCP_HOME"] = "~/mcp"
+        result = self.check(copy)
+        self.assertEqual(self.line(result, "taiga-mcp")[1], "current", result.stdout)
+        self.assertIn(str(self.mcp), self.line(result, "taiga-mcp"))
+
+        self.env["PYTAIGA_MCP_HOME"] = "relative/dir"
+        result = self.check(copy)
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertEqual(self.line(result, "taiga-mcp")[1], "unavailable")
+        self.assertIn("must be an absolute path", result.stdout)
+
+    def test_missing_mcp_checkout_needs_an_install(self):
+        copy = self.linked_copy()
+        self.env["PYTAIGA_MCP_HOME"] = str(self.tmp / "nowhere")
+
+        result = self.check(copy)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(self.line(result, "taiga-mcp")[1], "missing")
+        self.assertIn("next: dv taiga-mcp install", result.stdout)
+
+    def test_a_directory_that_is_not_a_checkout_is_unavailable(self):
+        copy = self.linked_copy()
+        other = self.tmp / "other"
+        other.mkdir()
+        self.env["PYTAIGA_MCP_HOME"] = str(other)
+
+        result = self.check(copy)
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertEqual(self.line(result, "taiga-mcp")[1], "unavailable")
+        self.assertIn("is not a pytaiga-mcp checkout", result.stdout)
+
+    def test_detached_mcp_checkout_is_compared_with_the_default_branch(self):
+        copy = self.linked_copy()
+        local = self.git(self.mcp, "rev-parse", "HEAD")
+        self.git(self.mcp, "checkout", "-q", "--detach", "HEAD~0")
+        self.fork_commit("src/server_full.py", "upstream change\n")
+
+        result = self.check(copy)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(self.line(result, "taiga-mcp")[1], "behind")
+        self.assertIn("origin/main", self.line(result, "taiga-mcp"))
+        self.assertIn(f"pinned at {local[:7]} (detached HEAD)", result.stdout)
+        self.assertIn(f"git -C {self.mcp} switch main && git -C {self.mcp} pull --ff-only", result.stdout)
+
+    def test_installed_marker_layout_is_pinned_and_not_compared(self):
+        copy = self.linked_copy()
+        pinned = self.tmp / "pinned"
+        (pinned / "src").mkdir(parents=True)
+        (pinned / ".installed").write_text("ec361ec5b1e0f00d ab12cd34 mcp[cli]>=1.2,<2\n")
+        self.watched.append(pinned)
+        self.env["PYTAIGA_MCP_HOME"] = str(pinned)
+
+        result = self.check(copy)
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        fields = self.line(result, "taiga-mcp")
+        self.assertEqual(fields[1], "pinned")
+        self.assertIn("ec361ec", fields)
+        self.assertIn("not compared", result.stdout)
+        self.assertIn("unset PYTAIGA_MCP_HOME", result.stdout)
+
+    def test_unreachable_mcp_origin_still_reports_the_template(self):
+        copy = self.linked_copy()
+        self.git(self.mcp, "remote", "set-url", "origin", str(self.tmp / "gone.git"))
+
+        result = self.check(copy)
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertEqual(self.line(result, "template")[1], "current")
+        self.assertEqual(self.line(result, "taiga-mcp")[1], "unavailable")
+
+    def test_needing_action_wins_over_not_compared(self):
+        copy = self.linked_copy()
+        self.template_commit("later.txt")
+        self.env["PYTAIGA_MCP_HOME"] = "relative/dir"
+
+        result = self.check(copy)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(self.line(result, "template")[1], "behind")
+        self.assertEqual(self.line(result, "taiga-mcp")[1], "unavailable")
+
+    def test_branch_without_upstream_is_compared_with_origin(self):
+        copy = self.linked_copy()
+        self.git(self.mcp, "switch", "-q", "-c", "local-work")
+        self.fork_commit("src/server_full.py", "upstream change\n")
+
+        result = self.check(copy)
+        self.assertEqual(self.line(result, "taiga-mcp")[1], "behind", result.stdout + result.stderr)
+        self.assertIn("branch local-work has no upstream; compared with origin/main", result.stdout)
+
+    def test_dirty_mcp_checkout_adds_a_note_only(self):
+        copy = self.linked_copy()
+        (self.mcp / "src/server_full.py").write_text("edited\n")
+        (self.mcp / "scratch.txt").write_text("scratch\n")
+
+        result = self.check(copy)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.line(result, "taiga-mcp")[1], "current")
+        self.assertIn("uncommitted changes in the checkout", result.stdout)
+
+    def test_changed_uv_lock_is_noted(self):
+        copy = self.linked_copy()
+        self.fork_commit("uv.lock", "lock 2\n")
+
+        result = self.check(copy)
+        self.assertEqual(self.line(result, "taiga-mcp")[1], "behind", result.stdout + result.stderr)
+        self.assertIn("uv.lock differs", result.stdout)
 
 
 if __name__ == "__main__":

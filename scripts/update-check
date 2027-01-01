@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""Report whether this copy is behind its upstream, changing nothing.
+"""Report whether this copy and the Taiga MCP checkout are behind their upstreams, changing nothing.
 
-Run as `dv update --check` or `scripts/update-from-template --check`. Commits are
-compared, not versions. The upstream is fetched into a temporary repository that
-borrows the checkout's objects, so the checkout's refs, FETCH_HEAD, index and
-config stay exactly as they were.
+Run as `dv update --check` or `scripts/update-from-template --check`. Two components are checked: the template revision incorporated into this copy, and
+the pytaiga-mcp checkout the launcher uses (PYTAIGA_MCP_HOME, default
+~/work/utils/pytaiga-mcp). Commits are compared, not versions. Each upstream is
+fetched into a temporary repository that borrows the checkout's objects, so the
+checkout's refs, FETCH_HEAD, index and config stay exactly as they were.
 
 Exit codes: 0 every component is current (or ahead), 1 at least one needs action,
 2 usage error, 3 nothing needs action but a component could not be compared.
 
-Other scripts reuse check_template() through runpy.run_path().
+Other scripts reuse check_template() and check_taiga_mcp() through runpy.run_path().
 """
 import argparse
 import contextlib
@@ -19,10 +20,12 @@ import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_TEMPLATE_URL = "https://github.com/Alterna-Dev-Studio/dev-env-template.git"
 FETCH_TIMEOUT = 60
+MCP_FILES = ("pyproject.toml", "uv.lock", "src/server_workflow.py", "src/server_full.py")
 NEEDS_ACTION = {"behind", "diverged", "unlinked", "missing"}
 NOT_COMPARED = {"unavailable", "pinned"}
 
@@ -180,6 +183,111 @@ def check_template(repo=ROOT, url=None, ref="main"):
     return result
 
 
+def mcp_version(text):
+    try:
+        return tomllib.loads(text).get("project", {}).get("version")
+    except (tomllib.TOMLDecodeError, AttributeError):
+        return None
+
+
+def default_branch(home, url):
+    """The branch a remote's HEAD points at, from ls-remote --symref."""
+    try:
+        listing = git(home, "ls-remote", "--symref", url, "HEAD", timeout=FETCH_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise Unavailable(f"reading {redact(url)} timed out after {FETCH_TIMEOUT} s") from None
+    if listing.returncode:
+        raise Unavailable(first_line(listing.stderr))
+    match = re.search(r"^ref: refs/heads/(\S+)\tHEAD$", listing.stdout, re.MULTILINE)
+    if not match:
+        raise Unavailable(f"{redact(url)} does not name a default branch")
+    return match.group(1)
+
+
+def check_taiga_mcp(home=None):
+    """Compare the pytaiga-mcp checkout the launcher uses with its configured upstream."""
+    home = Path(home or os.environ.get("PYTAIGA_MCP_HOME") or Path.home() / "work/utils/pytaiga-mcp").expanduser()
+    result = {"component": "taiga-mcp", "status": "unavailable", "local": None, "remote": None,
+              "upstream": "-", "path": str(home), "notes": [], "next": []}
+    if not home.is_absolute():
+        result["notes"].append(f"PYTAIGA_MCP_HOME must be an absolute path, not {home}")
+        return result
+    if not home.exists():
+        result["status"] = "missing"
+        result["next"].append("dv taiga-mcp install")
+        return result
+    marker = home / ".installed"
+    if marker.is_file() and (home / "src").is_dir():
+        fields = marker.read_text().split()
+        result.update(status="pinned", local=fields[0] if fields else None)
+        result["notes"] += ["install written by another project's pinned installer"
+                            " (e.g. internal-infra tools/pytaiga-mcp/install.sh)",
+                            "dv's launcher needs a pytaiga-mcp checkout with .venv;"
+                            " this install is not compared with an upstream"]
+        result["next"].append("unset PYTAIGA_MCP_HOME or set it to a checkout from dv taiga-mcp install")
+        return result
+    if any(not (home / name).is_file() for name in MCP_FILES):
+        result["notes"].append(f"{home} is not a pytaiga-mcp checkout")
+        return result
+    if output(home, "rev-parse", "--is-inside-work-tree") != "true":
+        result["notes"].append(f"{home} is not a Git checkout")
+        return result
+
+    local = output(home, "rev-parse", "HEAD")
+    result["local"] = local
+    result["local_version"] = mcp_version((home / "pyproject.toml").read_text())
+    branch = output(home, "symbolic-ref", "-q", "--short", "HEAD")
+    detached = branch is None
+    try:
+        if branch and output(home, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"):
+            remote_name = output(home, "config", f"branch.{branch}.remote")
+            ref = re.sub(r"^refs/heads/", "", output(home, "config", f"branch.{branch}.merge") or "")
+        else:
+            remote_name = "origin"
+            ref = None
+        url = output(home, "remote", "get-url", remote_name)
+        if url is None:
+            raise Unavailable(f"the checkout has no {remote_name} remote")
+        if ref is None:
+            ref = default_branch(home, url)
+            result["notes"].append(f"pinned at {short(local)} (detached HEAD)" if detached
+                                   else f"branch {branch} has no upstream; compared with origin/{ref}")
+        upstream = f"{remote_name}/{ref}"
+        result["upstream"] = upstream
+        with upstream_commit(home, url, ref) as (tmp, remote):
+            result["remote"] = remote
+            shown = git(home, "show", f"{remote}:pyproject.toml", git_dir=tmp)
+            result["remote_version"] = mcp_version(shown.stdout) if shown.returncode == 0 else None
+            status, ahead, behind = relation(home, tmp, local, remote)
+            result["status"] = status
+            versions = {result["local_version"], result["remote_version"]}
+            if status != "current" and len(versions) == 1 and None not in versions:
+                result["notes"].append(f"same version {result['local_version']}, different commits:"
+                                       " the version does not show which fixes you have")
+            if status == "behind":
+                result["notes"].append(plural(behind, "commit") + " behind")
+            elif status == "ahead":
+                result["notes"].append(plural(ahead, "local commit") + f" not in {upstream}")
+            elif status == "diverged":
+                result["notes"].append(f"{plural(ahead, 'local commit')} and {plural(behind, 'upstream commit')}")
+            if git(home, "diff", "--quiet", local, remote, "--", "uv.lock", git_dir=tmp).returncode == 1:
+                result["notes"].append("uv.lock differs; dependencies need a sync after updating")
+            if status == "behind":
+                pull = f"git -C {home} pull --ff-only && dv taiga-mcp install"
+                if detached:
+                    pull = f"git -C {home} switch {ref} && {pull}"
+                result["next"] += [pull, "restart Claude Code / Codex"]
+            elif status == "diverged":
+                result["next"].append(f"local commits differ from {upstream}; reconcile them by hand"
+                                      f" (git -C {home} log --oneline --left-right HEAD...{upstream})")
+    except Unavailable as error:
+        result["status"] = "unavailable"
+        result["notes"].append(str(error))
+    if output(home, "status", "--porcelain"):
+        result["notes"].append("uncommitted changes in the checkout")
+    return result
+
+
 def short(sha):
     return sha[:7] if sha else "-"
 
@@ -217,7 +325,7 @@ def main(argv=None):
                                       " then $DEV_ENV_TEMPLATE_URL, then the public template)")
     parser.add_argument("--ref", default="main", help="template branch or tag (default: main)")
     args = parser.parse_args(argv)
-    results = [check_template(ROOT, args.url, args.ref)]
+    results = [check_template(ROOT, args.url, args.ref), check_taiga_mcp()]
     print("\n".join(format_result(result) for result in results))
     return exit_code(results)
 
