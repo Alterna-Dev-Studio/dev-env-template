@@ -28,7 +28,7 @@ class ScriptTests(unittest.TestCase):
         self.home.mkdir()
         self.repo = self.tmp / "repo"
         (self.repo / "scripts").mkdir(parents=True)
-        for name in ("envtool", "setup", "setup-taiga-mcp", "taiga-mcp", "taiga-session", "taiga-story.sh", "taiga-comment.sh", "update-from-template", *('pangolin-token', 'pangolin-configure', 'pangolin-login', 'taiga-login')):
+        for name in ("envtool", "setup", "setup-taiga-mcp", "taiga-mcp", "taiga-session", "taiga-story.sh", "taiga-comment.sh", "update-from-template", "update-check", *('pangolin-token', 'pangolin-configure', 'pangolin-login', 'taiga-login')):
             shutil.copy2(ROOT / "scripts" / name, self.repo / "scripts" / name)
         shutil.copy2(ROOT / "profile.sh", self.repo / "profile.sh")
         shutil.copy2(ROOT / ".envrc", self.repo / ".envrc")
@@ -353,7 +353,9 @@ class ScriptTests(unittest.TestCase):
         result = self.run_dv("taiga-mcp", check=False)
         self.assertEqual(result.returncode, 1)
         self.assertIn("usage: taiga-mcp workflow|full", result.stderr)
-        self.assertIn("--base COMMIT", self.run_dv("update", "--help").stdout)
+        update_help = self.run_dv("update", "--help").stdout
+        self.assertIn("--base COMMIT", update_help)
+        self.assertIn("--check", update_help)
         result = self.run_dv("bogus", check=False)
         self.assertEqual(result.returncode, 2)
         self.assertIn("dv: unknown command 'bogus'", result.stderr)
@@ -796,7 +798,8 @@ class HelpAndPreflightTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue(result.stdout.startswith(f"usage: {name} COMMAND"), result.stdout)
             for command in ("export", "set", "list", "edit", "setup", "taiga-mcp install",
-                            "taiga-mcp workflow|full", "taiga-session", "taiga-login", "update"):
+                            "taiga-mcp workflow|full", "taiga-session", "taiga-login", "update",
+                            "update --check"):
                 self.assertIn(command, result.stdout)
             self.assertNotIn("init", result.stdout)
             bare = subprocess.run([str(ROOT / "bin" / name)], env=self.env, stdin=subprocess.DEVNULL,

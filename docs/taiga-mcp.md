@@ -20,6 +20,42 @@
 - When `codex` is on `PATH`, it also registers the launcher with Codex (see
   [Client registration](#client-registration)). Otherwise it prints the command to run later.
 
+## Check for updates
+
+`dv update --check` reports whether the pytaiga-mcp checkout is behind its upstream, along
+with the template check described in the [README](../README.md#updating-from-the-template).
+It changes nothing: no fetch into the checkout, no branch or dependency changes, and no client
+configuration edits. It finds the checkout the way the launcher does, from `PYTAIGA_MCP_HOME`
+or `~/work/utils/pytaiga-mcp`.
+
+It compares the checkout's commit with its branch's upstream (usually `origin/main`). It always
+prints both commits and both `pyproject.toml` versions, because two different commits can carry
+the same version number. The `taiga-mcp` line shows one of these statuses:
+
+- `current`: the checkout is at the upstream commit.
+- `behind`: the upstream has commits you don't. Run the suggested
+  `git -C <checkout> pull --ff-only && dv taiga-mcp install`, then restart Claude Code and
+  Codex. A note says when `uv.lock` changed too.
+- `ahead`: you have local commits the upstream doesn't. Nothing to do.
+- `diverged`: both sides have commits. Reconcile them by hand; the check suggests a
+  `git log` to compare them.
+- `missing`: there is no checkout at that path. Run `dv taiga-mcp install`.
+- `unavailable`: the path isn't a pytaiga-mcp Git checkout, `PYTAIGA_MCP_HOME` isn't absolute,
+  or the upstream couldn't be reached. The note says which.
+- `pinned`: the path holds an `.installed` marker and a `src/` directory, which another
+  project's pinned installer writes. dv's launcher can't run that layout, so it isn't
+  compared. Unset `PYTAIGA_MCP_HOME` or point it at a checkout from `dv taiga-mcp install`.
+
+A detached HEAD is compared with origin's default branch and noted as `pinned at <commit>`.
+A branch with no upstream is compared with origin's default branch too. Uncommitted changes
+add a note and don't change the status.
+
+`dv taiga-mcp install` alone doesn't move the checkout to a newer commit; it only syncs the
+virtual environment for the commit you have. Pull first, then install.
+
+Exit codes: 0 everything current (or ahead), 1 something needs action, 2 usage error, 3
+nothing needs action but something couldn't be compared.
+
 ## Launch
 
 `scripts/taiga-mcp workflow|full [profile|project/NAME]` starts the server over stdio.

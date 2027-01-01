@@ -26,6 +26,7 @@ COMMANDS = (
     ("pangolin-configure <scope> [options]", "store a Pangolin token in a vault scope"),
     ("taiga-session --cookie-jar PATH", "write a Pangolin cookie jar for Taiga REST scripts (curl -b PATH)"),
     ("update [options]", "merge the latest template into a template-sync branch"),
+    ("update --check", "report whether this copy and the Taiga MCP checkout are behind; changes nothing"),
 )
 
 
