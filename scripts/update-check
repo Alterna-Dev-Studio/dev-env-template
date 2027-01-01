@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""Report whether this copy is behind its upstream, changing nothing.
+
+Run as `dv update --check` or `scripts/update-from-template --check`. Commits are
+compared, not versions. The upstream is fetched into a temporary repository that
+borrows the checkout's objects, so the checkout's refs, FETCH_HEAD, index and
+config stay exactly as they were.
+
+Exit codes: 0 every component is current (or ahead), 1 at least one needs action,
+2 usage error, 3 nothing needs action but a component could not be compared.
+
+Other scripts reuse check_template() through runpy.run_path().
+"""
+import argparse
+import contextlib
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_TEMPLATE_URL = "https://github.com/Alterna-Dev-Studio/dev-env-template.git"
+FETCH_TIMEOUT = 60
+NEEDS_ACTION = {"behind", "diverged", "unlinked", "missing"}
+NOT_COMPARED = {"unavailable", "pinned"}
+
+
+class Unavailable(Exception):
+    """The upstream could not be reached or read."""
+
+
+def git(repo, *args, git_dir=None, timeout=None):
+    """Run git read-only: --no-optional-locks keeps `status` from rewriting the index."""
+    where = ["--git-dir", str(git_dir)] if git_dir else ["-C", str(repo)]
+    return subprocess.run(["git", "--no-optional-locks", *where, *args], cwd=repo,
+                          env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+                          capture_output=True, text=True, timeout=timeout)
+
+
+def output(repo, *args, git_dir=None):
+    result = git(repo, *args, git_dir=git_dir)
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def redact(text):
+    """Drop user:token@ from any URL so credentials are never printed."""
+    return re.sub(r"(://)[^@/\s]+@", r"\1", text)
+
+
+def repo_id(url):
+    """owner/name, so SSH, HTTPS and .git spellings of one repository compare equal."""
+    url = re.sub(r"^(git@[^:]+:|[a-z+]+://([^@/]+@)?[^/]+/)", "", url)
+    return re.sub(r"/+$", "", re.sub(r"\.git$", "", url))
+
+
+def first_line(text):
+    lines = [line for line in text.splitlines() if line.strip()]
+    return redact(lines[0].strip()) if lines else "git failed"
+
+
+@contextlib.contextmanager
+def upstream_commit(repo, url, ref):
+    """Yield (tmp_git_dir, sha) for `ref` at `url` without fetching into `repo`.
+
+    The temporary bare repository lists repo's objects as an alternate, so the
+    repo's own commits are visible there and only missing objects are fetched.
+    """
+    common = output(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if common is None:
+        raise Unavailable(f"{repo} is not a Git checkout")
+    with tempfile.TemporaryDirectory(prefix="update-check-") as tmp:
+        init = git(repo, "init", "-q", "--bare", tmp)
+        if init.returncode:
+            raise Unavailable(first_line(init.stderr))
+        (Path(tmp) / "objects/info/alternates").write_text(str(Path(common) / "objects") + "\n")
+        try:
+            fetch = git(repo, "fetch", "--quiet", "--no-tags", url, ref, git_dir=tmp, timeout=FETCH_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            raise Unavailable(f"fetching {redact(url)} timed out after {FETCH_TIMEOUT} s") from None
+        if fetch.returncode:
+            raise Unavailable(first_line(fetch.stderr))
+        yield tmp, output(repo, "rev-parse", "FETCH_HEAD", git_dir=tmp)
+
+
+def is_ancestor(repo, tmp, older, newer):
+    return git(repo, "merge-base", "--is-ancestor", older, newer, git_dir=tmp).returncode == 0
+
+
+def relation(repo, tmp, local, remote):
+    """(status, commits only local, commits only remote) for two commits."""
+    counts = output(repo, "rev-list", "--left-right", "--count", f"{local}...{remote}", git_dir=tmp)
+    ahead, behind = (int(n) for n in counts.split()) if counts else (0, 0)
+    if local == remote:
+        return "current", 0, 0
+    if is_ancestor(repo, tmp, local, remote):
+        return "behind", ahead, behind
+    if is_ancestor(repo, tmp, remote, local):
+        return "ahead", ahead, behind
+    return "diverged", ahead, behind
+
+
+def plural(count, noun):
+    return f"{count} {noun}{'' if count == 1 else 's'}"
+
+
+def template_url(repo, url=None):
+    """Same precedence as update-from-template: --url, the template remote, the env, the default."""
+    return (url or output(repo, "remote", "get-url", "template")
+            or os.environ.get("DEV_ENV_TEMPLATE_URL") or DEFAULT_TEMPLATE_URL)
+
+
+def tree_match(repo, tmp, head, remote):
+    """The template commit whose tree equals one of this copy's root commits, as the merge does."""
+    roots = output(repo, "rev-list", "--max-parents=0", head, git_dir=tmp) or ""
+    trees = {output(repo, "rev-parse", f"{root}^{{tree}}", git_dir=tmp) for root in roots.split()}
+    for line in (output(repo, "log", "--format=%H %T", remote, git_dir=tmp) or "").splitlines():
+        commit, tree = line.split()
+        if tree in trees:
+            return commit
+    return None
+
+
+def check_template(repo=ROOT, url=None, ref="main"):
+    """Compare the template revision incorporated into `repo` with the template upstream."""
+    repo = Path(repo)
+    url = template_url(repo, url)
+    result = {"component": "template", "status": "unavailable", "local": None, "remote": None,
+              "upstream": f"{redact(url)} {ref}", "notes": [], "next": []}
+    head = output(repo, "rev-parse", "--verify", "-q", "HEAD")
+    if head is None:
+        result["notes"].append(f"{repo} has no commits or is not a Git checkout")
+        return result
+    origin = output(repo, "remote", "get-url", "origin")
+    itself = bool(origin) and repo_id(origin) in (repo_id(url), repo_id(DEFAULT_TEMPLATE_URL))
+    try:
+        with upstream_commit(repo, url, ref) as (tmp, remote):
+            result["remote"] = remote
+            if itself:
+                status, ahead, behind = relation(repo, tmp, head, remote)
+                result.update(status=status, local=head)
+                result["notes"].append("this checkout is the template")
+                if status == "behind":
+                    result["notes"].append(plural(behind, "commit") + " behind")
+                    result["next"].append("git pull --ff-only")
+                elif status == "ahead":
+                    result["notes"].append(plural(ahead, "local commit") + " not in the upstream")
+                elif status == "diverged":
+                    result["notes"].append(f"{plural(ahead, 'local commit')} and"
+                                           f" {plural(behind, 'upstream commit')} differ")
+                    result["next"].append("git pull, then reconcile the differences by hand")
+            elif (base := output(repo, "merge-base", head, remote, git_dir=tmp)) is not None:
+                result["local"] = base
+                if is_ancestor(repo, tmp, remote, head):
+                    result["status"] = "current"
+                else:
+                    count = int(output(repo, "rev-list", "--count", f"{head}..{remote}", git_dir=tmp))
+                    result["status"] = "behind"
+                    result["notes"].append(plural(count, "template commit") + " to merge")
+                    result["next"].append("dv update")
+            else:
+                result["status"] = "unlinked"
+                start = tree_match(repo, tmp, head, remote)
+                if start:
+                    count = int(output(repo, "rev-list", "--count", f"{start}..{remote}", git_dir=tmp))
+                    result["local"] = start
+                    result["notes"].append(f"this copy started from template commit {start[:7]} (same files);"
+                                           " the first dv update links the histories;"
+                                           f" {plural(count, 'template commit')} since")
+                    result["next"].append("dv update")
+                else:
+                    result["notes"].append("no template commit matches this copy's first commit")
+                    result["next"].append("dv update --base COMMIT")
+    except Unavailable as error:
+        result["notes"].append(str(error))
+        result["next"].append("check the URL/network, or pass --url")
+    if output(repo, "status", "--porcelain"):
+        result["notes"].append("uncommitted changes; dv update needs a clean tree")
+    return result
+
+
+def short(sha):
+    return sha[:7] if sha else "-"
+
+
+def describe(commit, version):
+    return f"{short(commit)} ({version})" if version else short(commit)
+
+
+def format_result(result):
+    line = (f"{result['component']:<10} {result['status']:<11} "
+            f"local {describe(result['local'], result.get('local_version'))}  "
+            f"remote {describe(result['remote'], result.get('remote_version'))}  {result['upstream']}")
+    if result.get("path"):
+        line += f"  {result['path']}"
+    lines = [line]
+    lines += [f"{'':<11}note: {note}" for note in result["notes"]]
+    lines += [f"{'':<11}next: {command}" for command in result["next"]]
+    return "\n".join(lines)
+
+
+def exit_code(results):
+    statuses = {result["status"] for result in results}
+    if statuses & NEEDS_ACTION:
+        return 1
+    if statuses & NOT_COMPARED:
+        return 3
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="update-check", description=__doc__.split("\n\n")[0],
+                                     epilog="Exit codes: 0 current, 1 action needed, 2 usage,"
+                                            " 3 could not check.")
+    parser.add_argument("--url", help="template repository (default: the template remote,"
+                                      " then $DEV_ENV_TEMPLATE_URL, then the public template)")
+    parser.add_argument("--ref", default="main", help="template branch or tag (default: main)")
+    args = parser.parse_args(argv)
+    results = [check_template(ROOT, args.url, args.ref)]
+    print("\n".join(format_result(result) for result in results))
+    return exit_code(results)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (RuntimeError, OSError, ValueError) as error:
+        print(f"update-check: {redact(str(error))}", file=sys.stderr)
+        sys.exit(3)
