@@ -195,6 +195,7 @@ class UpdateCheckTests(unittest.TestCase):
         self.env["DEV_ENV_TEMPLATE_URL"] = str(self.template)
         result = self.check(copy)
         self.assertEqual(self.line(result, "template")[1], "unlinked", result.stdout + result.stderr)
+        self.assertIn(str(self.template), self.line(result, "template"))
 
         self.env["DEV_ENV_TEMPLATE_URL"] = str(self.tmp / "missing-env")
         self.git(copy, "remote", "add", "template", str(self.tmp / "missing-remote"))
@@ -222,7 +223,7 @@ class UpdateCheckTests(unittest.TestCase):
         result = self.check(copy, "--url", str(self.tmp / "nonexistent"))
         self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
         self.assertEqual(self.line(result, "template")[1], "unavailable")
-        self.assertIn("next:", result.stdout)
+        self.assertIn("next: check the URL/network, or pass --url\n", result.stdout)
 
     def test_stale_remote_tracking_ref_stays_stale(self):
         copy = self.linked_copy()
@@ -240,6 +241,7 @@ class UpdateCheckTests(unittest.TestCase):
         result = self.check(copy, "--url", "https://user:s3cret-token@example.invalid/none.git")
         self.assertNotIn("s3cret-token", result.stdout + result.stderr)
         self.assertEqual(self.line(result, "template")[1], "unavailable")
+        self.assertIn("https://example.invalid/none.git", self.line(result, "template"))
 
     def test_base_with_check_is_a_usage_error_and_help_documents_it(self):
         copy = self.copy_from_template()
