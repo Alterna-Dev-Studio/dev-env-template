@@ -7,6 +7,7 @@ stderr. Upstreams are local paths; nothing touches the network.
 Run with: python3 -m unittest discover -s tests
 """
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -183,12 +184,30 @@ class DoctorTests(unittest.TestCase):
         return {line[:13].strip(): line[14:25].strip() for line in result.stdout.splitlines()
                 if line[:1].strip()}
 
+    def register(self, mcp_json=None, claude=None, claude_local=None, codex=None):
+        """Write client configs: .mcp.json in the copy, ~/.claude.json and ~/.codex/config.toml."""
+        if mcp_json is not None:
+            (self.copy / ".mcp.json").write_text(json.dumps({"mcpServers": mcp_json}))
+        if claude is not None or claude_local is not None:
+            data = {"oauthAccount": {"emailAddress": "someone@example.com"}, "mcpServers": claude or {},
+                    "projects": {str(self.copy): {"mcpServers": claude_local or {}}}}
+            self.claude_json = Path(self.env.get("CLAUDE_CONFIG_DIR") or self.home) / ".claude.json"
+            self.claude_json.parent.mkdir(parents=True, exist_ok=True)
+            self.claude_json.write_text(json.dumps(data))
+        if codex is not None:
+            config = Path(self.env.get("CODEX_HOME") or self.home / ".codex") / "config.toml"
+            config.parent.mkdir(parents=True, exist_ok=True)
+            config.write_text(codex)
+
+    def launcher(self, *args, **extra):
+        return {"type": "stdio", "command": str(self.copy / "scripts/taiga-mcp"), "args": list(args), **extra}
+
     def test_everything_current_is_ok_and_exits_0(self):
         result = self.doctor()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.labels(result), {
             "tools": "ok", "launcher": "ok", "checkout": "ok", "taiga-mcp": "current",
-            "capabilities": "ok", "template": "current"})
+            "capabilities": "ok", "template": "current", "clients": "ok"})
         self.assertEqual(self.row(result, "tools")[1],
                          "git, uv, sops, age-keygen, direnv; codex absent, claude absent")
         self.assertEqual(self.row(result, "checkout")[1], f"{self.mcp} (.venv present)")
@@ -318,6 +337,73 @@ class DoctorTests(unittest.TestCase):
             time.sleep(0.1)
         os.kill(pid, 9)
         self.fail(f"the transport process {pid} outlived the timeout")
+
+
+    def test_clients_lists_every_launcher_entry_in_source_order(self):
+        launcher = self.copy / "scripts/taiga-mcp"
+        self.register(mcp_json={"taiga-py": {"command": "scripts/taiga-mcp", "args": ["full"]},
+                                "other": {"command": "npx", "args": ["x"]}},
+                      claude={"taiga-py": self.launcher("workflow", "project/x",
+                                                        env={"OTHER": "env-SECRET-6"})},
+                      claude_local={"taiga-local": self.launcher("full")},
+                      codex=f'[mcp_servers.taiga-py]\ncommand = "{launcher}"\nargs = ["full"]\n')
+        result = self.doctor()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        label, summary = self.row(result, "clients")
+        self.assertEqual(label, "ok")
+        self.assertEqual(summary, f"claude project taiga-py: {launcher} full")
+        self.assertIn("\n" + " " * 26 + f"claude user taiga-py: {launcher} workflow project/x\n"
+                      + " " * 26 + f"claude local taiga-local: {launcher} full\n"
+                      + " " * 26 + f"codex user taiga-py: {launcher} full\n", result.stdout)
+        self.assertIn("note: Claude reports taiga-py at both user and project scope", result.stdout)
+        self.assertNotIn("npx", result.stdout)
+        self.assertNotIn("someone@example.com", result.stdout)
+
+    def test_a_broken_or_credential_bearing_entry_fails(self):
+        self.register(claude={"gone": self.launcher("full", command=str(self.tmp / "old/scripts/taiga-mcp")),
+                              "mode": self.launcher("stdio"),
+                              "creds": self.launcher("full", env={"TAIGA_PASSWORD": "pw-SECRET-1",
+                                                                  "PANGOLIN_SESSION_TOKEN": "tok-SECRET-2"})})
+        result = self.doctor()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(self.row(result, "clients")[0], "fail")
+        self.assertIn(f"note: claude user gone: {self.tmp / 'old/scripts/taiga-mcp'} is not an executable file",
+                      result.stdout)
+        self.assertIn(f"next: claude mcp remove -s user gone && claude mcp add -s user gone --"
+                      f" {self.copy / 'scripts/taiga-mcp'} full", result.stdout)
+        self.assertIn("note: claude user mode: the first argument must be workflow or full, not stdio",
+                      result.stdout)
+        self.assertIn("note: claude user creds: its env sets PANGOLIN_SESSION_TOKEN, TAIGA_PASSWORD",
+                      result.stdout)
+        self.assertIn("next: remove PANGOLIN_SESSION_TOKEN, TAIGA_PASSWORD from the claude user creds env",
+                      result.stdout)
+
+    def test_codex_without_a_taiga_py_entry_fails_and_a_malformed_config_is_unknown(self):
+        self.stub("codex")
+        self.register(codex='[mcp_servers.other]\ncommand = "npx"\n')
+        result = self.doctor()
+        self.assertEqual(self.row(result, "clients")[0], "fail", result.stdout)
+        self.assertIn("next: dv taiga-mcp install", result.stdout)
+
+        (Path(self.path) / "codex").unlink()
+        self.register(codex='[mcp_servers.taiga-py\ncommand = "env-SECRET-6"\n')
+        result = self.doctor()
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertEqual(self.row(result, "clients")[0], "unknown")
+        self.assertRegex(result.stdout, r"note: .*/\.codex/config\.toml could not be parsed"
+                                        r" \(line 1, column \d+\)")
+
+    def test_claude_config_dir_and_codex_home_redirect_the_reads(self):
+        self.register(claude={"in-home": self.launcher("full")})
+        self.env.update(CLAUDE_CONFIG_DIR=str(self.home / "claude-config"),
+                        CODEX_HOME=str(self.home / "codex-home"))
+        self.register(claude={"in-dir": self.launcher("full")},
+                      codex=f'[mcp_servers.taiga-py]\ncommand = "{self.copy / "scripts/taiga-mcp"}"\n'
+                            'args = ["workflow"]\n')
+        result = self.doctor()
+        self.assertIn("claude user in-dir:", result.stdout)
+        self.assertIn("codex user taiga-py:", result.stdout)
+        self.assertNotIn("in-home", result.stdout)
 
 
 if __name__ == "__main__":

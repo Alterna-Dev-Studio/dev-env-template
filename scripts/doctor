@@ -9,16 +9,21 @@ Run as `dv doctor` or `scripts/doctor`. One row per check, in this order:
   taiga-mcp     that checkout's revision against its upstream, as `dv update --check` reports it
   capabilities  what the checkout supports (workflow, full, Pangolin sessions, share links, cookie jars)
   template      this copy's template revision, as `dv update --check` reports it
+  clients       Claude Code (.mcp.json, ~/.claude.json) and Codex (~/.codex/config.toml) entries
+                that run a scripts/taiga-mcp launcher, with their mode and scope
 
 Each failed check prints `next:` lines with the command that fixes it. Doctor never
 changes configuration, the vault, client registrations, the checkout or any stored
 credential, and never prints a secret.
 """
 import argparse
+import json
 import os
 from pathlib import Path
+import re
 import runpy
 import sys
+import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
 envtool = runpy.run_path(str(ROOT / "scripts/envtool"))
@@ -176,6 +181,129 @@ def check_template(timeout):
                result["notes"], result["next"], label=result["status"])
 
 
+def config_error(path, error):
+    """Where a config file failed to parse: the path, line and column, never its content."""
+    line = getattr(error, "lineno", None)
+    column = getattr(error, "colno", None)
+    if line is None:
+        found = re.search(r"line (\d+), column (\d+)", str(error))
+        line, column = found.groups() if found else ("?", "?")
+    return f"{path} could not be parsed (line {line}, column {column})"
+
+
+def client_sources():
+    """(client, scope, path, servers loader) for each config file, in the order clients are reported."""
+    claude = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home()) / ".claude.json"
+    codex = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "config.toml"
+
+    def mcp_json(text):
+        return [("project", json.loads(text).get("mcpServers"))]
+
+    def claude_json(text):
+        # Only the server tables: the rest of this file can hold account data.
+        data = json.loads(text)
+        project = (data.get("projects") or {}).get(str(ROOT)) or {}
+        return [("user", data.get("mcpServers")), ("local", project.get("mcpServers"))]
+
+    def codex_toml(text):
+        return [("user", tomllib.loads(text).get("mcp_servers"))]
+
+    return [("claude", ROOT / ".mcp.json", mcp_json), ("claude", claude, claude_json),
+            ("codex", codex, codex_toml)]
+
+
+def read_clients():
+    """The registered scripts/taiga-mcp entries, as (client, scope, name, command, args, env),
+    plus the problems reading them: (entries, unreadable paths, every Codex server name)."""
+    entries, unreadable, codex_names = [], [], set()
+    for client, path, load in client_sources():
+        if not path.is_file():
+            continue
+        try:
+            tables = load(path.read_text())
+        except (OSError, UnicodeDecodeError) as error:
+            unreadable.append(f"{path} could not be read ({type(error).__name__})")
+            continue
+        except (json.JSONDecodeError, tomllib.TOMLDecodeError) as error:
+            unreadable.append(config_error(path, error))
+            continue
+        except AttributeError:
+            unreadable.append(f"{path} does not hold an object")
+            continue
+        for scope, servers in tables:
+            if not isinstance(servers, dict):
+                continue
+            for name, entry in servers.items():
+                if client == "codex":
+                    codex_names.add(name)
+                if not isinstance(entry, dict) or not isinstance(entry.get("command"), str):
+                    continue
+                command = entry["command"]
+                if not command.endswith("scripts/taiga-mcp"):
+                    continue
+                if path.name == ".mcp.json" and not Path(command).is_absolute():
+                    command = str(ROOT / command)
+                args = [str(arg) for arg in entry.get("args") or []]
+                env = {str(k): str(v) for k, v in (entry.get("env") or {}).items()} \
+                    if isinstance(entry.get("env"), dict) else {}
+                entries.append((client, scope, name, command, args, env))
+    return entries, unreadable, codex_names
+
+
+def entry_label(entry):
+    client, scope, name = entry[:3]
+    return f"{client} {scope} {name}"
+
+
+def entry_fix(entry):
+    client, scope, name, command, args, _ = entry
+    if client == "codex":
+        return "dv taiga-mcp install"
+    if scope == "project":
+        return f"git -C {ROOT} checkout -- .mcp.json scripts/taiga-mcp"
+    return (f"claude mcp remove -s {scope} {name} && claude mcp add -s {scope} {name} --"
+            f" {ROOT / 'scripts/taiga-mcp'} {' '.join(args) or 'workflow'}")
+
+
+def check_clients(entries, unreadable, codex_names):
+    lines, notes, next_lines = [], [], []
+    failed = False
+    for entry in entries:
+        client, scope, name, command, args, env = entry
+        label = entry_label(entry)
+        lines.append(f"{label}: {' '.join([command, *args])}")
+        if not (Path(command).is_file() and os.access(command, os.X_OK)):
+            failed = True
+            notes.append(f"{label}: {command} is not an executable file")
+            next_lines.append(entry_fix(entry))
+        if not args or args[0] not in check["LAUNCHER_MODES"]:
+            failed = True
+            notes.append(f"{label}: the first argument must be workflow or full, not {' '.join(args[:1]) or 'nothing'}")
+            next_lines.append(entry_fix(entry))
+        if credentials := sorted(key for key in env if key.startswith(("TAIGA_", "PANGOLIN_"))):
+            failed = True
+            notes.append(f"{label}: its env sets {', '.join(credentials)}")
+            next_lines.append(f"remove {', '.join(credentials)} from the {label} env;"
+                              " the launcher reads credentials from the vault")
+        if Path(command).resolve().parent.parent != ROOT:
+            notes.append(f"{label}: launcher from another clone ({Path(command).parent.parent})")
+    user = {entry[2] for entry in entries if entry[:2] == ("claude", "user")}
+    project = {entry[2] for entry in entries if entry[:2] == ("claude", "project")}
+    if "taiga-py" in user & project:
+        notes.append("Claude reports taiga-py at both user and project scope;"
+                     " the project entry wins in this repository")
+    if project and not user:
+        notes.append("no Claude user entry; this repository's .mcp.json covers Claude here")
+    if envtool["locate"]("codex") and "taiga-py" not in codex_names:
+        failed = True
+        notes.append("codex is installed but has no taiga-py entry")
+        next_lines.append("dv taiga-mcp install")
+    notes += unreadable
+    level = "fail" if failed else "unknown" if unreadable else "ok"
+    summary = "\n".join(lines) or "no client runs a scripts/taiga-mcp launcher"
+    return Row("clients", level, summary, notes, list(dict.fromkeys(next_lines)))
+
+
 def parse(argv):
     parser = argparse.ArgumentParser(
         prog="doctor", description=__doc__.split("\n\n")[0],
@@ -204,6 +332,9 @@ def parse(argv):
 def main(argv=None):
     args = parse(argv)
     report = Report()
+    entries, unreadable, codex_names = read_clients()
+    for entry in entries:
+        report.scrub(*entry[5].values())
     report.add(check_tools())
     report.add(check_launcher())
     mcp, error = run_update_check("checkout", check["check_taiga_mcp"], timeout=args.timeout)
@@ -216,6 +347,7 @@ def main(argv=None):
         report.add(check_revision(mcp))
         report.add(check_capabilities(mcp))
     report.add(check_template(args.timeout))
+    report.add(check_clients(entries, unreadable, codex_names))
     return report.exit_code()
 
 
