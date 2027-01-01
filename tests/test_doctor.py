@@ -7,15 +7,18 @@ stderr. Upstreams are local paths; nothing touches the network.
 Run with: python3 -m unittest discover -s tests
 """
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ("doctor", "update-check", "update-from-template", "envtool", "setup", "taiga-mcp",
@@ -62,6 +65,8 @@ class DoctorTests(unittest.TestCase):
         self.copy = self.linked_copy()
         self.watched.append(self.copy)
         self.path = self.minimal_path()
+        self.env.update(TAIGA_API_URL="http://localhost:9/api/v1", TAIGA_USERNAME="jon",
+                        TAIGA_PASSWORD="pw-SECRET-1")
 
     # Fixtures copied from test_update_check.py, so no test module imports another.
 
@@ -199,6 +204,23 @@ class DoctorTests(unittest.TestCase):
             config.parent.mkdir(parents=True, exist_ok=True)
             config.write_text(codex)
 
+    def vault(self, scope, values):
+        """Store `values` in a vault scope of the copy, creating the identity and vault first."""
+        if not (shutil.which("sops") and shutil.which("age-keygen")):
+            self.skipTest("requires sops and age-keygen")
+        envtool = str(self.copy / "scripts/envtool")
+        if not (self.copy / ".sops.yaml").exists():
+            subprocess.run([envtool, "init"], env=self.env, check=True, capture_output=True)
+        code = ("import runpy, sys, json; tool = runpy.run_path(sys.argv[1]); "
+                "data = tool['decrypt'](sys.argv[2]); data.update(json.loads(sys.argv[3])); "
+                "tool['encrypt'](sys.argv[2], data)")
+        subprocess.run(["python3", "-I", "-c", code, envtool, scope, json.dumps(values)], env=self.env,
+                       check=True, capture_output=True)
+
+    def without_taiga_env(self):
+        for name in ("TAIGA_API_URL", "TAIGA_USERNAME", "TAIGA_PASSWORD"):
+            self.env.pop(name, None)
+
     def launcher(self, *args, **extra):
         return {"type": "stdio", "command": str(self.copy / "scripts/taiga-mcp"), "args": list(args), **extra}
 
@@ -207,7 +229,7 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.labels(result), {
             "tools": "ok", "launcher": "ok", "checkout": "ok", "taiga-mcp": "current",
-            "capabilities": "ok", "template": "current", "clients": "ok"})
+            "capabilities": "ok", "template": "current", "clients": "ok", "credentials": "ok"})
         self.assertEqual(self.row(result, "tools")[1],
                          "git, uv, sops, age-keygen, direnv; codex absent, claude absent")
         self.assertEqual(self.row(result, "checkout")[1], f"{self.mcp} (.venv present)")
@@ -404,6 +426,122 @@ class DoctorTests(unittest.TestCase):
         self.assertIn("claude user in-dir:", result.stdout)
         self.assertIn("codex user taiga-py:", result.stdout)
         self.assertNotIn("in-home", result.stdout)
+
+
+    def test_the_environment_is_the_source_when_all_three_are_set_and_no_scope_is_named(self):
+        self.env["PANGOLIN_SESSION_TOKEN"] = "tok-SECRET-2"
+        self.env["PANGOLIN_DASHBOARD_URL"] = "https://pangolin.example"
+        result = self.doctor()
+        self.assertEqual(self.row(result, "credentials"), (
+            "ok", "environment (TAIGA_API_URL, TAIGA_USERNAME, TAIGA_PASSWORD set); Pangolin: session"))
+        self.assertIn("note: Taiga at http://localhost:9\n", result.stdout)
+        self.assertNotIn("/api/v1", result.stdout)
+
+        self.env["TAIGA_API_URL"] = "https://user:pw-SECRET-1@taiga.example/api/v1?x=env-SECRET-6"
+        result = self.doctor()
+        self.assertIn("note: Taiga at https://taiga.example\n", result.stdout)
+
+    def test_a_vault_scope_missing_a_setting_fails_with_the_command_that_sets_it(self):
+        self.vault("project/p", {"TAIGA_API_URL": "http://localhost:9/api/v1", "TAIGA_USERNAME": "jon"})
+        self.watched.append(self.copy / "secrets")
+        result = self.doctor("--scope", "project/p")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(self.row(result, "credentials"), (
+            "fail", "vault scope project/p (TAIGA_API_URL set, TAIGA_USERNAME set, TAIGA_PASSWORD missing);"
+                    " Pangolin: none"))
+        self.assertIn("next: dv set project/p TAIGA_PASSWORD\n", result.stdout)
+
+        # Without --scope and without all three in the environment, the launcher uses profile.
+        self.without_taiga_env()
+        self.vault("profile", {"TAIGA_API_URL": "http://localhost:9/api/v1", "TAIGA_USERNAME": "jon",
+                               "TAIGA_PASSWORD": "pw-SECRET-1"})
+        self.env["TAIGA_USERNAME"] = "someone-else"
+        result = self.doctor()
+        self.assertEqual(self.row(result, "credentials")[1],
+                         "vault scope profile (TAIGA_API_URL, TAIGA_USERNAME, TAIGA_PASSWORD set); Pangolin: none")
+
+    def test_each_pangolin_kind_is_named_and_a_session_needs_a_dashboard(self):
+        kinds = {
+            "session": ({"PANGOLIN_SESSION_TOKEN": "tok-SECRET-2",
+                         "PANGOLIN_DASHBOARD_URL": "https://pangolin.example"}, "ok"),
+            "session without a dashboard": ({"PANGOLIN_SESSION_TOKEN": "tok-SECRET-2"}, "fail"),
+            "share-link": ({"PANGOLIN_RESOURCE_TOKEN": "tok-SECRET-2"}, "ok"),
+            "header tokens": ({"PANGOLIN_ACCESS_TOKEN_ID": "id", "PANGOLIN_ACCESS_TOKEN": "tok-SECRET-2"}, "ok"),
+            "none": ({}, "ok"),
+        }
+        for name, (settings, level) in kinds.items():
+            with self.subTest(name):
+                env = {key: value for key, value in self.env.items() if not key.startswith("PANGOLIN_")}
+                self.env = {**env, **settings}
+                result = self.doctor()
+                label, summary = self.row(result, "credentials")
+                self.assertEqual(label, level, result.stdout)
+                self.assertTrue(summary.endswith("Pangolin: " + name.removesuffix(" without a dashboard")),
+                                summary)
+                if level == "fail":
+                    self.assertIn("note: PANGOLIN_SESSION_TOKEN needs PANGOLIN_DASHBOARD_URL", result.stdout)
+                    self.assertIn("next: dv taiga-login profile", result.stdout)
+                if name == "header tokens":
+                    self.assertIn("REST scripts that use taiga-session refuse header tokens", result.stdout)
+
+    def test_vault_scopes_come_from_file_names_and_show_the_clients_that_use_them(self):
+        self.vault("profile", {})
+        self.vault("project/x", {"TAIGA_PASSWORD": "pw-SECRET-1"})
+        self.register(mcp_json={"taiga-py": {"command": "scripts/taiga-mcp", "args": ["full"]}},
+                      claude={"taiga-x": self.launcher("workflow", "project/x"),
+                              "taiga-y": self.launcher("workflow", "project/y")})
+        result = self.doctor()
+        self.assertIn("note: vault scopes: profile (claude project taiga-py), project/x (claude user taiga-x)\n",
+                      result.stdout)
+        self.assertIn("note: claude user taiga-y uses project/y, which has no vault file", result.stdout)
+
+    def test_credentials_that_need_a_capability_the_checkout_lacks_fail_capabilities(self):
+        self.env.update(PANGOLIN_SESSION_TOKEN="tok-SECRET-2", PANGOLIN_DASHBOARD_URL="https://p.example")
+        (self.mcp / "src/config.py").write_text("PANGOLIN_RESOURCE_TOKEN\n")
+        result = self.doctor()
+        self.assertEqual(self.row(result, "capabilities"), (
+            "fail", "workflow, full, pangolin-share-link, cookie-jar"))
+        self.assertIn("note: the Pangolin session credentials need pangolin-session, which this checkout lacks",
+                      result.stdout)
+        self.assertIn(f"next: git -C {self.mcp} pull --ff-only && dv taiga-mcp install", result.stdout)
+
+        self.git(self.mcp, "checkout", "--", "src/config.py")
+        (self.mcp / "src/pangolin_cookies.py").unlink()
+        result = self.doctor()
+        self.assertEqual(self.row(result, "capabilities")[0], "fail", result.stdout)
+        self.assertIn("need cookie-jar", result.stdout)
+
+        for name in ("PANGOLIN_SESSION_TOKEN", "PANGOLIN_DASHBOARD_URL"):
+            del self.env[name]
+        self.env.update(PANGOLIN_ACCESS_TOKEN_ID="id", PANGOLIN_ACCESS_TOKEN="tok-SECRET-2")
+        result = self.doctor()
+        self.assertEqual(self.row(result, "capabilities")[0], "ok", result.stdout)
+
+    def test_a_vault_without_its_identity_fails_with_envtools_message(self):
+        self.vault("profile", {"TAIGA_API_URL": "http://localhost:9/api/v1"})
+        (self.home / ".config/sops/age/keys.txt").unlink()
+        self.without_taiga_env()
+        result = self.doctor()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        label, summary = self.row(result, "credentials")
+        self.assertEqual(label, "fail")
+        self.assertTrue(summary.startswith("vault scope profile: No age identity at "), summary)
+
+    def test_selecting_credentials_fills_the_scrub_set(self):
+        env = {**self.env, "PANGOLIN_SESSION_TOKEN": "tok-SECRET-2",
+               "PANGOLIN_DASHBOARD_URL": "https://pangolin.example"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            doctor = runpy.run_path(str(self.copy / "scripts/doctor"))
+            out = io.StringIO()
+            report = doctor["Report"](out)
+            chosen = doctor["select_credentials"](None, report)
+        self.assertEqual((chosen["source"], chosen["kind"]), ("environment", "session"))
+        self.assertLessEqual({"pw-SECRET-1", "tok-SECRET-2"}, report.secrets)
+        self.assertNotIn("https://pangolin.example", report.secrets)
+        report.scrub("auth-SECRET-4")
+        report.add(doctor["Row"]("x", "fail", "saw auth-SECRET-4 and pw-SECRET-1", notes=["tok-SECRET-2"]))
+        self.assertEqual(out.getvalue().splitlines(),
+                         ["x             fail        saw *** and ***", " " * 14 + "note: ***"])
 
 
 if __name__ == "__main__":

@@ -11,6 +11,9 @@ Run as `dv doctor` or `scripts/doctor`. One row per check, in this order:
   template      this copy's template revision, as `dv update --check` reports it
   clients       Claude Code (.mcp.json, ~/.claude.json) and Codex (~/.codex/config.toml) entries
                 that run a scripts/taiga-mcp launcher, with their mode and scope
+  credentials   the source the launcher would use (the environment or a vault scope), which
+                Taiga settings it holds (names only), the Pangolin credential kind and the
+                vault scopes that exist
 
 Each failed check prints `next:` lines with the command that fixes it. Doctor never
 changes configuration, the vault, client registrations, the checkout or any stored
@@ -24,6 +27,7 @@ import re
 import runpy
 import sys
 import tomllib
+import urllib.parse
 
 ROOT = Path(__file__).resolve().parent.parent
 envtool = runpy.run_path(str(ROOT / "scripts/envtool"))
@@ -46,6 +50,15 @@ CAPABILITIES = (
     ("pangolin-share-link", "src/config.py", "PANGOLIN_RESOURCE_TOKEN"),
     ("cookie-jar", "src/pangolin_cookies.py", None),
 )
+TAIGA_NAMES = ("TAIGA_API_URL", "TAIGA_USERNAME", "TAIGA_PASSWORD")
+# The Pangolin settings scripts/taiga-mcp passes to the server, in its order.
+PANGOLIN_NAMES = ("PANGOLIN_RESOURCE_TOKEN", "PANGOLIN_ACCESS_TOKEN_ID", "PANGOLIN_ACCESS_TOKEN",
+                  "PANGOLIN_SESSION_REQUEST_PARAM", "PANGOLIN_DASHBOARD_URL", "PANGOLIN_SESSION_TOKEN",
+                  "PANGOLIN_SESSION_COOKIE")
+NOT_SECRET = ("PANGOLIN_DASHBOARD_URL", "PANGOLIN_SESSION_REQUEST_PARAM")
+# What each Pangolin kind needs from the checkout.
+KIND_NEEDS = {"session": ("pangolin-session", "cookie-jar"),
+              "share-link": ("pangolin-share-link", "cookie-jar")}
 # Exceptions update-check's own main catches; doctor reports them as an unknown row.
 ERRORS = (RuntimeError, OSError, ValueError)
 INDENT = " " * 14
@@ -163,12 +176,18 @@ def capabilities(home):
     return found
 
 
-def check_capabilities(result):
+def check_capabilities(result, kind=None):
     home = Path(result["path"])
     if not home.is_absolute() or not home.is_dir():
         return Row("capabilities", "unknown", f"not run: no checkout at {home}")
     found = capabilities(home)
-    return Row("capabilities", "ok", ", ".join(found) or "none")
+    summary = ", ".join(found) or "none"
+    if lacking := [name for name in KIND_NEEDS.get(kind, ()) if name not in found]:
+        # The stale-MCP case: the credentials need something this checkout predates.
+        return Row("capabilities", "fail", summary,
+                   [f"the Pangolin {kind} credentials need {', '.join(lacking)}, which this checkout lacks"],
+                   result["next"] or [f"git -C {home} pull --ff-only && dv taiga-mcp install"])
+    return Row("capabilities", "ok", summary)
 
 
 def check_template(timeout):
@@ -304,6 +323,107 @@ def check_clients(entries, unreadable, codex_names):
     return Row("clients", level, summary, notes, list(dict.fromkeys(next_lines)))
 
 
+def origin(url):
+    """scheme://host[:port] of a URL, without userinfo, path or query."""
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    return f"{parts.scheme}://{host}{f':{parts.port}' if parts.port else ''}"
+
+
+def pangolin_kind(values):
+    """The Pangolin credential pytaiga-mcp would use, in its precedence."""
+    if values.get("PANGOLIN_SESSION_TOKEN"):
+        return "session"
+    if values.get("PANGOLIN_RESOURCE_TOKEN"):
+        return "share-link"
+    if values.get("PANGOLIN_ACCESS_TOKEN") or values.get("PANGOLIN_ACCESS_TOKEN_ID"):
+        return "header tokens"
+    return "none"
+
+
+def select_credentials(scope, report):
+    """The settings scripts/taiga-mcp would use, chosen by its rule; values stay in memory.
+
+    Returns a dict with source, scope (the vault scope, or None for the environment),
+    values, kind and error. Every secret value goes into the report's scrub set.
+    """
+    if scope is None and all(os.environ.get(name) for name in TAIGA_NAMES):
+        values = {name: os.environ[name] for name in TAIGA_NAMES}
+        values.update({name: os.environ.get(name, "") for name in PANGOLIN_NAMES})
+        chosen = {"source": "environment", "scope": None, "values": values, "error": None}
+    else:
+        used = scope or "profile"
+        chosen = {"source": f"vault scope {used}", "scope": used, "values": {}, "error": None}
+        try:
+            envtool["path_for"](used)
+            chosen["values"] = envtool["decrypt"](used)
+        except ERRORS as error:
+            chosen["error"] = str(error)
+    values = chosen["values"]
+    report.scrub(values.get("TAIGA_PASSWORD"),
+                 *(value for name, value in values.items()
+                   if name.startswith("PANGOLIN_") and name not in NOT_SECRET))
+    chosen["kind"] = pangolin_kind(values)
+    chosen["complete"] = chosen["error"] is None and all(values.get(name) for name in TAIGA_NAMES)
+    return chosen
+
+
+def vault_scopes():
+    """Scopes that have a vault file, from file names only (nothing is decrypted)."""
+    found = ["profile"] if envtool["path_for"]("profile").is_file() else []
+    project = ROOT / "secrets/project"
+    if project.is_dir():
+        found += sorted(f"project/{path.name.removesuffix('.enc.json')}"
+                        for path in project.glob("*.enc.json"))
+    return found
+
+
+def check_credentials(chosen, entries):
+    scope = chosen["scope"] or "profile"
+    values = chosen["values"]
+    if chosen["error"]:
+        return Row("credentials", "fail", f"{chosen['source']}: {chosen['error']}")
+    missing = [name for name in TAIGA_NAMES if not values.get(name)]
+    if missing:
+        names = ", ".join(f"{name} {'missing' if name in missing else 'set'}" for name in TAIGA_NAMES)
+    else:
+        names = f"{', '.join(TAIGA_NAMES)} set"
+    kind = chosen["kind"]
+    summary = f"{chosen['source']} ({names}); Pangolin: {kind}"
+    notes, next_lines = [], [f"dv set {scope} {name}" for name in missing]
+    if values.get("TAIGA_API_URL"):
+        notes.append(f"Taiga at {origin(values['TAIGA_API_URL'])}")
+    if kind == "session" and not values.get("PANGOLIN_DASHBOARD_URL"):
+        missing.append("PANGOLIN_DASHBOARD_URL")
+        notes.append("PANGOLIN_SESSION_TOKEN needs PANGOLIN_DASHBOARD_URL")
+        next_lines.append(f"dv taiga-login {scope}")
+    if kind == "header tokens":
+        notes.append("REST scripts that use taiga-session refuse header tokens;"
+                     " dv taiga-login stores a session they can use")
+    # Each launcher reads the vault of its own clone; only this clone's are listed here.
+    users = {}
+    for entry in entries:
+        args, clone = entry[4], Path(entry[3]).resolve().parent.parent
+        named = args[1] if len(args) > 1 else None
+        if clone == ROOT:
+            users.setdefault(named, []).append(entry_label(entry))
+        elif named and envtool["SCOPE"].fullmatch(named) \
+                and not (clone / "secrets" / f"{named}.enc.json").is_file():
+            notes.append(f"{entry_label(entry)} uses {named}, which has no vault file in {clone}")
+    scopes = vault_scopes()
+    listed = []
+    for name in scopes:
+        who = users.get(name, []) + (users.get(None, []) if name == "profile" else [])
+        listed.append(f"{name} ({', '.join(who)})" if who else name)
+    notes.append(f"vault scopes: {', '.join(listed) or 'none'}")
+    for name, who in users.items():
+        if name is not None and name not in scopes:
+            notes.append(f"{', '.join(who)} use{'s' if len(who) == 1 else ''} {name}, which has no vault file")
+    return Row("credentials", "fail" if missing else "ok", summary, notes, next_lines)
+
+
 def parse(argv):
     parser = argparse.ArgumentParser(
         prog="doctor", description=__doc__.split("\n\n")[0],
@@ -335,6 +455,8 @@ def main(argv=None):
     entries, unreadable, codex_names = read_clients()
     for entry in entries:
         report.scrub(*entry[5].values())
+    chosen = select_credentials(args.scope, report)
+    kind = chosen["kind"] if chosen["error"] is None else None
     report.add(check_tools())
     report.add(check_launcher())
     mcp, error = run_update_check("checkout", check["check_taiga_mcp"], timeout=args.timeout)
@@ -345,9 +467,10 @@ def main(argv=None):
     else:
         report.add(check_checkout(mcp))
         report.add(check_revision(mcp))
-        report.add(check_capabilities(mcp))
+        report.add(check_capabilities(mcp, kind))
     report.add(check_template(args.timeout))
     report.add(check_clients(entries, unreadable, codex_names))
+    report.add(check_credentials(chosen, entries))
     return report.exit_code()
 
 
