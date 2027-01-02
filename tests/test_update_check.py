@@ -260,6 +260,14 @@ class UpdateCheckTests(unittest.TestCase):
             self.assertEqual(self.line(result, "template")[1], "unavailable", url)
             self.assertIn(shown, self.line(result, "template"), url)
 
+        # A helper that runs and fails can echo a later argument on stderr.
+        self.env["GIT_ALLOW_PROTOCOL"] = "file:ext"
+        result = self.check(copy, "--url", "ext::sh -c s3cret-token")
+        self.assertNotIn("s3cret-token", result.stdout + result.stderr)
+        self.assertEqual(self.line(result, "template")[1], "unavailable")
+        self.assertIn("ext::(hidden)", self.line(result, "template"))
+        self.env["GIT_ALLOW_PROTOCOL"] = "file"
+
         self.git(self.mcp, "remote", "set-url", "origin",
                  "https://example.invalid/mcp.git?access_token=s3cret-token")
         result = self.check(copy)

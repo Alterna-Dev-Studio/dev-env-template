@@ -115,6 +115,13 @@ def repo_id(url):
 
 
 def first_line(text, url=None):
+    """The first line of git's stderr, redacted.
+
+    A remote helper's command writes to the same stderr and can echo any of its
+    arguments, so when `url` is a helper address none of that output is shown.
+    """
+    if url and HELPER_URL.match(url):
+        return f"git could not read {display_url(url)}"
     lines = [line for line in text.splitlines() if line.strip()]
     return redact(lines[0].strip(), url) if lines else "git failed"
 
