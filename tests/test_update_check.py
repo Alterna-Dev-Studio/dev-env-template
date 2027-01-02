@@ -250,10 +250,21 @@ class UpdateCheckTests(unittest.TestCase):
         copy = self.copy_from_template()
         self.env["GIT_ALLOW_PROTOCOL"] = "file"  # refuse https without touching the network
 
-        result = self.check(copy, "--url", "https://user:s3cret-token@example.invalid/none.git")
+        for url, shown in (("https://user:s3cret-token@example.invalid/none.git",
+                            "https://example.invalid/none.git"),
+                           ("https://example.invalid/none.git?token=s3cret-token#s3cret-token",
+                            "https://example.invalid/none.git"),
+                           ("ext::sh -c s3cret-token", "ext::(hidden)")):
+            result = self.check(copy, "--url", url)
+            self.assertNotIn("s3cret-token", result.stdout + result.stderr, url)
+            self.assertEqual(self.line(result, "template")[1], "unavailable", url)
+            self.assertIn(shown, self.line(result, "template"), url)
+
+        self.git(self.mcp, "remote", "set-url", "origin",
+                 "https://example.invalid/mcp.git?access_token=s3cret-token")
+        result = self.check(copy)
         self.assertNotIn("s3cret-token", result.stdout + result.stderr)
-        self.assertEqual(self.line(result, "template")[1], "unavailable")
-        self.assertIn("https://example.invalid/none.git", self.line(result, "template"))
+        self.assertEqual(self.line(result, "taiga-mcp")[1], "unavailable")
 
     def test_base_with_check_is_a_usage_error_and_help_documents_it(self):
         copy = self.copy_from_template()
@@ -436,6 +447,21 @@ class UpdateCheckTests(unittest.TestCase):
         self.assertIn(f"pinned at {local[:7]} (detached HEAD)", result.stdout)
         self.assertIn(f"git -C {self.mcp} switch main && git -C {self.mcp} pull --ff-only", result.stdout)
 
+    def test_an_mcp_checkout_with_no_commits_is_unavailable(self):
+        copy = self.linked_copy()
+        empty = self.tmp / "empty-mcp"
+        shutil.copytree(self.seed, empty, ignore=shutil.ignore_patterns(".git"))
+        self.add_venv(empty)
+        self.git(empty, "init", "-q", "-b", "main")
+        self.git(empty, "remote", "add", "origin", str(self.fork))
+        self.env["PYTAIGA_MCP_HOME"] = str(empty)
+        self.watched.append(empty)
+
+        result = self.check(copy)
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertEqual(self.line(result, "taiga-mcp")[1], "unavailable")
+        self.assertIn(f"note: {empty} has no commits", result.stdout)
+
     def test_another_projects_pinned_install_is_unusable(self):
         copy = self.linked_copy()
         pinned = self.tmp / "pinned"
@@ -549,7 +575,8 @@ class UpdateCheckTests(unittest.TestCase):
         elapsed = time.monotonic() - started
         self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
         self.assertEqual(self.line(result, "template")[1], "unavailable")
-        self.assertIn(f"fetching {url} timed out after 1 s", result.stdout)
+        self.assertIn("fetching ext::(hidden) timed out after 1 s", result.stdout)
+        self.assertNotIn(url, result.stdout)
         self.assertLess(elapsed, 15)
         self.assert_stopped(pidfile)
 
@@ -558,8 +585,8 @@ class UpdateCheckTests(unittest.TestCase):
         url, pidfile = self.hanging_remote()
         self.git(self.mcp, "remote", "set-url", "origin", url)
 
-        for detach, message in ((False, f"fetching {url} timed out after 1 s"),
-                                (True, f"reading {url} timed out after 1 s")):
+        for detach, message in ((False, "fetching ext::(hidden) timed out after 1 s"),
+                                (True, "reading ext::(hidden) timed out after 1 s")):
             if detach:
                 self.git(self.mcp, "checkout", "-q", "--detach")
             pidfile.unlink(missing_ok=True)

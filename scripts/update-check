@@ -31,6 +31,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 
 try:
     import tomllib
@@ -80,9 +81,31 @@ def output(repo, *args, git_dir=None, timeout=DEFAULT_TIMEOUT):
     return result.stdout.strip() if result.returncode == 0 else None
 
 
-def redact(text):
-    """Drop user:token@ from any URL so credentials are never printed."""
-    return re.sub(r"(://)[^@/\s]+@", r"\1", text)
+URL = re.compile(r"""[A-Za-z][A-Za-z0-9+.-]*://[^\s'"]+""")
+HELPER_URL = re.compile(r"""\b[A-Za-z][A-Za-z0-9+.-]*::[^\s'"]+""")
+
+
+def display_url(url):
+    """`url` without any part that can carry a secret, for printing.
+
+    user:token@, the query and the fragment are dropped, and a remote helper's
+    address (<transport>::<address>, such as an ext:: command) is hidden entirely.
+    """
+    if helper := re.match(r"[A-Za-z][A-Za-z0-9+.-]*::", url):
+        return helper.group(0) + "(hidden)"
+    parts = urllib.parse.urlsplit(url)
+    if "://" not in url or not parts.scheme:
+        return url  # a local path or scp-like git@host:owner/repo
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], parts.path, "", ""))
+
+
+def redact(text, *urls):
+    """`text` with each of `urls`, and anything else URL-shaped, shown by display_url()."""
+    for url in urls:
+        if url:
+            text = text.replace(url, display_url(url))
+    text = HELPER_URL.sub(lambda match: display_url(match.group(0)), text)
+    return URL.sub(lambda match: display_url(match.group(0)), text)
 
 
 def repo_id(url):
@@ -91,9 +114,9 @@ def repo_id(url):
     return re.sub(r"/+$", "", re.sub(r"\.git$", "", url))
 
 
-def first_line(text):
+def first_line(text, url=None):
     lines = [line for line in text.splitlines() if line.strip()]
-    return redact(lines[0].strip()) if lines else "git failed"
+    return redact(lines[0].strip(), url) if lines else "git failed"
 
 
 @contextlib.contextmanager
@@ -114,9 +137,9 @@ def upstream_commit(repo, url, ref, timeout=DEFAULT_TIMEOUT):
         try:
             fetch = git(repo, "fetch", "--quiet", "--no-tags", url, ref, git_dir=tmp, timeout=timeout)
         except TimedOut:
-            raise TimedOut(f"fetching {redact(url)} timed out after {timeout:g} s") from None
+            raise TimedOut(f"fetching {display_url(url)} timed out after {timeout:g} s") from None
         if fetch.returncode:
-            raise Unavailable(first_line(fetch.stderr))
+            raise Unavailable(first_line(fetch.stderr, url))
         yield tmp, output(repo, "rev-parse", "FETCH_HEAD", git_dir=tmp, timeout=timeout)
 
 
@@ -176,10 +199,10 @@ def check_template(repo=ROOT, url=None, ref="main", timeout=DEFAULT_TIMEOUT):
     """
     repo = Path(repo)
     result = {"component": "template", "status": "unavailable", "local": None, "remote": None,
-              "upstream": f"{redact(url or DEFAULT_TEMPLATE_URL)} {ref}", "notes": [], "next": []}
+              "upstream": f"{display_url(url or DEFAULT_TEMPLATE_URL)} {ref}", "notes": [], "next": []}
     try:
         url = template_url(repo, url, timeout)
-        result["upstream"] = f"{redact(url)} {ref}"
+        result["upstream"] = f"{display_url(url)} {ref}"
         head = output(repo, "rev-parse", "--verify", "-q", "HEAD", timeout=timeout)
         if head is None:
             result["notes"].append(f"{repo} has no commits or is not a Git checkout")
@@ -263,12 +286,12 @@ def default_branch(home, url, timeout=DEFAULT_TIMEOUT):
     try:
         listing = git(home, "ls-remote", "--symref", url, "HEAD", timeout=timeout)
     except TimedOut:
-        raise TimedOut(f"reading {redact(url)} timed out after {timeout:g} s") from None
+        raise TimedOut(f"reading {display_url(url)} timed out after {timeout:g} s") from None
     if listing.returncode:
-        raise Unavailable(first_line(listing.stderr))
+        raise Unavailable(first_line(listing.stderr, url))
     match = re.search(r"^ref: refs/heads/(\S+)\tHEAD$", listing.stdout, re.MULTILINE)
     if not match:
-        raise Unavailable(f"{redact(url)} does not name a default branch")
+        raise Unavailable(f"{display_url(url)} does not name a default branch")
     return match.group(1)
 
 
@@ -327,7 +350,9 @@ def check_taiga_mcp(home=None, timeout=DEFAULT_TIMEOUT):
         if output(home, "rev-parse", "--is-inside-work-tree", timeout=timeout) != "true":
             result["notes"].append(f"{home} is not a Git checkout")
             return result
-        local = output(home, "rev-parse", "HEAD", timeout=timeout)
+        local = output(home, "rev-parse", "--verify", "-q", "HEAD", timeout=timeout)
+        if local is None:
+            raise Unavailable(f"{home} has no commits")
         result["local"] = local
         result["local_version"] = mcp_version((home / "pyproject.toml").read_text())
         branch = output(home, "symbolic-ref", "-q", "--short", "HEAD", timeout=timeout)
