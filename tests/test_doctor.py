@@ -633,7 +633,7 @@ class DoctorTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 15)
         self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
         self.assertEqual(self.row(result, "taiga-mcp")[0], "unavailable")
-        self.assertIn(f"note: fetching ext::{script} timed out after 1 s", result.stdout)
+        self.assertIn("note: fetching ext::(hidden) timed out after 1 s", result.stdout)
         pid = int(pidfile.read_text())
         for _ in range(50):
             try:
