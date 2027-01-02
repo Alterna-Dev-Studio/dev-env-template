@@ -20,6 +20,60 @@
 - When `codex` is on `PATH`, it also registers the launcher with Codex (see
   [Client registration](#client-registration)). Otherwise it prints the command to run later.
 
+## Check for updates
+
+`dv update --check` reports whether the pytaiga-mcp checkout is behind its upstream, along
+with the template check described in the [README](../README.md#updating-from-the-template).
+It changes nothing: no fetch into the checkout, no branch or dependency changes, and no client
+configuration edits. It finds the checkout the way the launcher does, from `PYTAIGA_MCP_HOME`
+or `~/work/utils/pytaiga-mcp`.
+
+It compares the checkout's commit with its branch's upstream (usually `origin/main`). It always
+prints both commits and both `pyproject.toml` versions, because two different commits can carry
+the same version number. The `taiga-mcp` line shows one of these statuses:
+
+- `current`: the checkout is at the upstream commit.
+- `behind`: the upstream has commits you don't. Run the suggested
+  `git -C <checkout> pull --ff-only && dv taiga-mcp install`, then restart Claude Code and
+  Codex. A note says when `uv.lock` changed too.
+- `ahead`: you have local commits the upstream doesn't. Nothing to do.
+- `diverged`: both sides have commits. Reconcile them by hand; the check suggests a
+  `git log` to compare them.
+- `missing`: there is no checkout at that path. Run `dv taiga-mcp install`.
+- `unusable`: the launcher would refuse to start, so this needs fixing. The check uses the
+  launcher's own rule: `PYTAIGA_MCP_HOME` must be absolute (a leading `~` is expanded), and the
+  path must hold `.venv/bin/python`, `src/server_workflow.py` and `src/server_full.py`. The note
+  and `next:` line say which case it is:
+  - `PYTAIGA_MCP_HOME` is relative: set it to an absolute path, or unset it to use
+    `~/work/utils/pytaiga-mcp`.
+  - a pytaiga-mcp checkout with no `.venv`: run `dv taiga-mcp install`.
+  - an install from another project's pinned installer (an `.installed` marker and a `src/`
+    directory, with `venv/` instead of `.venv/`): unset `PYTAIGA_MCP_HOME` or point it at a
+    checkout from `dv taiga-mcp install`.
+  - anything else, such as an empty directory or a file: move it aside and run
+    `dv taiga-mcp install`, or point `PYTAIGA_MCP_HOME` at a pytaiga-mcp checkout.
+- `unavailable`: the launcher can start, but the checkout couldn't be compared: it isn't a Git
+  checkout, or the upstream couldn't be reached in time. The note says which.
+
+A detached HEAD is compared with origin's default branch and noted as `pinned at <commit>`.
+A branch with no upstream is compared with origin's default branch too; because `git pull` has
+no tracking branch to use there, the suggested update is
+`git -C <checkout> fetch origin <branch> && git -C <checkout> merge --ff-only origin/<branch>`.
+Uncommitted changes
+add a note and don't change the status.
+
+`dv taiga-mcp install` alone doesn't move the checkout to a newer commit; it only syncs the
+virtual environment for the commit you have. Pull first, then install.
+
+Each Git command the check runs, including the fetch and the `ls-remote` that finds origin's
+default branch, is stopped after 60 seconds together with any `ssh` it started. A remote that
+doesn't answer in time is reported as `unavailable` with a `timed out after N s` note. Pass
+`--timeout SECONDS` (any positive number) to change the limit.
+
+Exit codes: 0 everything current (or ahead), 1 something needs action, 2 usage error
+(including a `--timeout` that isn't a positive number), 3 nothing needs action but something
+couldn't be compared.
+
 ## Launch
 
 `scripts/taiga-mcp workflow|full [profile|project/NAME]` starts the server over stdio.

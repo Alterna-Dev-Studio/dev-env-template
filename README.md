@@ -52,6 +52,7 @@ You end up with your own private copy of this repository on GitHub, cloned to yo
 | `./scripts/taiga-story.sh` | Fetches a Taiga story |
 | `./scripts/taiga-comment.sh` | Comments on a Taiga item |
 | `dv update` | Merges the latest template into a `template-sync` branch of your copy |
+| `dv update --check [--timeout SECONDS]` | Reports whether your copy and the Taiga MCP checkout are behind; changes nothing |
 | `python3 -m unittest discover -s tests -v` | Runs the tests |
 
 `dv` (also `dev-env`) is on `PATH` in every shell that has loaded the profile and runs the scripts in `scripts/` from any directory; `dv --help` lists its commands. Scopes are `profile` or `project/<name>`. Before setup has run, or in a script that may start without the profile, call the scripts by path instead.
@@ -61,6 +62,8 @@ You end up with your own private copy of this repository on GitHub, cloned to yo
 Your copy doesn't follow the template on its own. Run `dv update` to merge the latest template into a new `template-sync` branch; nothing is pushed. Review the branch, run the tests, then push it and open a PR (or merge it locally). Your vault and age identity are never touched: the template has no `secrets/`.
 
 The first sync links the two histories. A copy made with `gh dev-env` or `gh repo create --template` is matched to the template commit it started from, so only real changes on both sides conflict. A copy made some other way merges with every differing file in conflict unless you pass `--base COMMIT`. Later syncs are ordinary merges. `dv update --help` lists the options.
+
+Run `dv update --check` first to see whether there is anything to update. It changes nothing, and it works on a copy with uncommitted changes. It compares commits, not version numbers, with the template and with the pytaiga-mcp upstream: two checkouts can report the same version and still hold different fixes. Each line shows your commit, the upstream commit and a status, and ends with the next command to run. Each Git command it runs, including each fetch, is stopped after 60 seconds, together with any `ssh` it started, and that part is reported as `unavailable`; pass `--timeout SECONDS` (any positive number) to change the limit. It exits 0 when everything is current, 1 when something needs action, 2 on a usage error (including a `--timeout` that isn't a positive number), and 3 when nothing needs action but something could not be checked. The Taiga MCP part is described in [docs/taiga-mcp.md](docs/taiga-mcp.md#check-for-updates).
 
 ## Secrets and scopes
 
