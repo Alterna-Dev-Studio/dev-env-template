@@ -206,3 +206,154 @@ A project script outside this repository calls `"$DEV_ENV_HOME/scripts/taiga-ses
 
 In a session, call `get_default_session` first and prefer `login()` without explicit
 credentials.
+
+## Diagnose with dv doctor
+
+`dv doctor` (or `./scripts/doctor`) prints one row per check, with a `next:` line under each
+failure naming the command that fixes it. It changes nothing: no configuration, vault, client
+registration, checkout or stored credential. It never prints a password, a Pangolin token, a
+cookie, the Taiga auth token or an MCP session ID; as a second guard, any such value that
+reached a message is printed as `***`.
+
+```
+dv doctor [--scope SCOPE] [--project SLUG|ID|URL] [--timeout SECONDS]
+          [--proxy-address ADDR[:PORT]] [--resolver URL|none]
+```
+
+- `--scope profile|project/<name>`: check the vault scope a launcher with that scope argument
+  would use.
+- `--project`: also look up this project, by slug (`cholo-bots`), ID (`39`) or Taiga URL
+  (`https://taiga.example/project/cholo-bots/...`), through the connection and through the MCP
+  server.
+- `--timeout SECONDS` (any positive number, default 10): bounds every wait. That is each Git
+  command in the `taiga-mcp` and `template` rows (it is passed to the `dv update --check`
+  checks), each HTTP request, each public-DNS query, the Pangolin sign-in and each MCP response.
+- `--proxy-address ADDR[:PORT]` and `--resolver URL|none`: see
+  [How the proxy path is tested](#how-the-proxy-path-is-tested).
+
+### The rows
+
+- `tools`: `git`, `uv`, `sops`, `age-keygen` and `direnv`, each with its install hint when
+  missing. `codex` and `claude` are optional: listed as found or `absent`, never a failure.
+- `launcher`: `scripts/taiga-mcp` in this clone.
+- `checkout`, `taiga-mcp` and `template`: the pytaiga-mcp checkout and both revisions, exactly as
+  [Check for updates](#check-for-updates) and the README's
+  [Updating from the template](../README.md#updating-from-the-template) describe them, with the
+  same statuses (including `unusable`) and `next:` lines. When the launcher would refuse the
+  checkout, the fix is printed once, under `checkout`.
+- `capabilities`: what the checkout's files show it supports: `workflow`, `full`,
+  `pangolin-session`, `pangolin-share-link` and `cookie-jar` (the `taiga-session` handshake).
+  It fails only when your credentials need one that is missing (a stale checkout), for example
+  a Pangolin session with no `pangolin-session`.
+- `clients`: every Claude Code (`.mcp.json` in this repository, `~/.claude.json` user and
+  local entries, or `$CLAUDE_CONFIG_DIR/.claude.json`) and Codex (`~/.codex/config.toml`, or
+  `$CODEX_HOME/config.toml`) entry whose command is a `scripts/taiga-mcp` launcher, with its mode
+  and scope. Only the server entries are read, and never their `env` values. An entry fails when
+  its command isn't executable, its mode isn't `workflow` or `full`, or its `env` sets any
+  `TAIGA_*` or `PANGOLIN_*` name (only the names are printed; keep credentials in the vault).
+  It also fails when `codex` is installed with no `taiga-py` entry (`next: dv taiga-mcp
+  install`). A launcher from another clone, or a `taiga-py` at both Claude user and project
+  scope, is a note. A config file that can't be parsed makes the row unknown.
+- `credentials`: the source the launcher would use, by its own rule: the environment when
+  `TAIGA_API_URL`, `TAIGA_USERNAME` and `TAIGA_PASSWORD` are all set and no `--scope` is given,
+  otherwise the vault scope (`--scope`, default `profile`). It shows each setting as `set` or
+  `missing` (`next: dv set <scope> NAME`), Taiga's address without credentials or path, and the
+  Pangolin kind: `session` (which needs `PANGOLIN_DASHBOARD_URL`), `share-link`,
+  `header tokens` or `none`. It lists this clone's vault scopes from their file names, with the
+  clients that use each.
+- `connection`: the path this network uses to reach Taiga. `direct (this network reaches Taiga
+  without Pangolin)`, or `verified proxy access (this network uses Pangolin)` after the same
+  Pangolin sign-in the MCP server does.
+- `proxy`: the public Pangolin path, tested from any network, described below.
+- `login`: `signed in as <user> (user <id>)`, through the connection's path. The user name and
+  ID are the only account details doctor prints.
+- `project` (with `--project`): `<id> <slug> "<name>"`.
+- `mcp`: one row per registered launcher, described below.
+- `mcp via proxy`: the same launchers again through the public path, when the `proxy` row
+  tested it from the LAN. There is no such row when the connection already went through
+  Pangolin.
+
+### Outcomes and fixes
+
+| Row shows | Meaning | Fix |
+|---|---|---|
+| `direct (this network reaches Taiga without Pangolin)` | On the LAN (or no Pangolin). | Nothing. |
+| `verified proxy access ...` | Pangolin let the sign-in through, and Taiga accepted it. | Nothing. |
+| `Pangolin session expired or has no access to this resource; ...` | The stored Pangolin session ran out. | `dv taiga-login <scope>` |
+| `Pangolin refused the request (session expired or no access)` | Pangolin answered Taiga's login with an empty 401. | `dv taiga-login <scope>` |
+| `wrong dashboard: Pangolin redirects to <origin>, PANGOLIN_DASHBOARD_URL is <origin>` | The stored session belongs to another Pangolin. | `dv taiga-login <scope> --dashboard-url <origin>` |
+| `Taiga is behind Pangolin (<origin>) and there is no Pangolin credential in the <source>` | This path needs Pangolin, and the source has no token. | `dv taiga-login <scope>` |
+| `Taiga rejected the username or password from <source>` | Taiga's own login failed. | `dv set <scope> TAIGA_PASSWORD` |
+| `TAIGA_API_URL does not look like a Taiga API (wrong instance or URL)` | The login URL answered 404 or not JSON. | `dv set <scope> TAIGA_API_URL` |
+| `<origin> unreachable (<error>)` | No answer: refused, timed out, DNS or TLS. | Check the network and `TAIGA_API_URL`, or raise `--timeout`. |
+| `wrong instance: the project is on <origin>, <source> uses <origin>` | The project URL is on another Taiga. | The `next:` line names the vault scope for that instance: `dv doctor --scope <scope> --project <slug>`. |
+| `<project>: not found, or account <user> cannot see it` | The slug or ID is wrong, or this account has no access. | Check the slug; the `next:` lines name each scope to try, for example `dv doctor --scope project/cholo-bots --project cholo-bots`. |
+
+For example, when a default MCP session can't see a project:
+
+```
+dv doctor --project cholo-bots
+dv doctor --scope project/<name> --project cholo-bots
+```
+
+The first run names the account that answered and the scopes to try; the second checks the
+scope whose login can see it.
+
+### How the proxy path is tested
+
+On the LAN, Taiga usually answers directly, so the public Pangolin path, the one every client
+off the LAN uses, would go untested. Doctor tests it anyway:
+
+1. It finds Taiga's public address with a public DNS-over-HTTPS resolver (Cloudflare, then
+   Google). Only the Taiga host name is sent. `--proxy-address ADDR[:PORT]` gives the address
+   instead, `--resolver URL` picks another resolver, and `--resolver none` sends nothing.
+2. It connects to that address with the real host name, so the URL, the `Host` header and the
+   certificate check are exactly what an off-LAN client sends. Only name resolution changes:
+   `scripts/pin-resolve/sitecustomize.py` pins the Taiga host name to the public address, in
+   doctor and, through `PYTHONPATH` and `DV_PIN_HOSTS`, in each process it starts.
+3. It runs the Pangolin sign-in the MCP server uses (`scripts/taiga-session`, which runs
+   pytaiga-mcp's own handshake; for header tokens, the same headers the server sends, and only
+   to the Taiga origin), then Taiga's login, then the MCP server itself (`mcp via proxy`).
+
+The `proxy` row is never ok unless that path was exercised:
+
+- ok: `verified proxy access via <address> (public DNS|--proxy-address) through <dashboard>`,
+  or `not behind Pangolin (the public address answers directly)` when no Pangolin credential is
+  configured and none is needed.
+- fail: the public path is broken, and every client off the LAN will hit it (an expired
+  session, no credential, a wrong dashboard, a refused login, or
+  `the public address <address> presents a certificate that is not valid for <host>`).
+- unknown: it could not be tested from here. `could not find Taiga's public address`
+  (the resolver didn't answer, or `--resolver none`; pass `--proxy-address`),
+  `could not reach the public address <address> from this network` (no route or no NAT
+  hairpin; run `dv doctor` from another network, or pass `--proxy-address`), or
+  `the public address let this network through without Pangolin (a bypass rule?), so the
+  Pangolin login could not be tested from here`. Unknown gives exit 3, never a pass.
+
+### The MCP step
+
+Doctor starts each registered launcher (the distinct `scripts/taiga-mcp` entries from the
+`clients` row, in the order `.mcp.json`, Claude user, Claude local, Codex) the way its client
+starts it, with the entry's `env` added. With `--scope S` it starts only the entries with scope
+argument `S`, or this clone's `scripts/taiga-mcp full S` with the note
+`no client uses this scope`. With no registration it starts `scripts/taiga-mcp full` with the
+note `no client registration found`.
+
+Over stdio it initializes the server, lists its tools, calls `get_default_session` and, with
+`--project`, looks the project up: `get_project` or `get_project_by_slug` in full mode,
+`get_project_overview` in workflow mode. A row reads
+`<client> <scope> <name> (<mode>): signed in; project <id> <slug> found`. Failures:
+
+- `the MCP server has no <tool>`: the checkout predates the tool. Update it as the
+  `taiga-mcp` row says.
+- `the MCP server could not sign in with <source>`: the server's own login failed; the `login`
+  row shows why.
+- `the launcher exited: <message>`: the launcher refused to start, for example
+  `taiga-mcp: Install pytaiga-mcp and its virtual environment at ...` or
+  `taiga-mcp: Missing Taiga settings: ...`.
+- `the MCP server did not answer within N s`: the server hung; doctor stops its whole process
+  group.
+- `signed in; project <slug>: not found`: the server's account can't see the project.
+
+Exit codes: 0 every check ok, 1 at least one check fails, 2 usage error (including a `--timeout`
+that isn't a positive number), 3 nothing fails but something couldn't be checked.

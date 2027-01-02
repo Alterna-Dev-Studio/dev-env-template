@@ -1,9 +1,11 @@
 # Dev-env template test conventions
 
 The current suite uses Python `unittest` in `tests/test_shell.py`,
-`tests/test_scripts.py`, `tests/test_update.py` and `tests/test_update_check.py`. Tests invoke Bash and repository scripts with
+`tests/test_scripts.py`, `tests/test_update.py`, `tests/test_update_check.py` and
+`tests/test_doctor.py`. Tests invoke Bash and repository scripts with
 `subprocess.run`, capture output, and use temporary home and repository
-directories. `tests/test_scripts.py` skips the SOPS-backed suite unless
+directories. Network tests use loopback fakes and pass `--proxy-address` or `--resolver`, so none
+reaches a public resolver. `tests/test_scripts.py` skips the SOPS-backed suite unless
 `sops`, `age-keygen`, and `direnv` are installed.
 
 Follow those existing patterns. Assert return codes and the

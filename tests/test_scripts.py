@@ -799,7 +799,7 @@ class HelpAndPreflightTests(unittest.TestCase):
             self.assertTrue(result.stdout.startswith(f"usage: {name} COMMAND"), result.stdout)
             for command in ("export", "set", "list", "edit", "setup", "taiga-mcp install",
                             "taiga-mcp workflow|full", "taiga-session", "taiga-login", "update",
-                            "update --check"):
+                            "update --check", "doctor"):
                 self.assertIn(command, result.stdout)
             self.assertNotIn("init", result.stdout)
             bare = subprocess.run([str(ROOT / "bin" / name)], env=self.env, stdin=subprocess.DEVNULL,
