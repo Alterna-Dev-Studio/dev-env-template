@@ -47,10 +47,15 @@ import sys
 import tempfile
 import threading
 import time
-import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
+
+try:
+    import tomllib
+except ImportError:  # Python 3.10 and older: the Codex config is reported as unread.
+    tomllib = None
+TOMLDecodeError = tomllib.TOMLDecodeError if tomllib else json.JSONDecodeError
 
 ROOT = Path(__file__).resolve().parent.parent
 envtool = runpy.run_path(str(ROOT / "scripts/envtool"))
@@ -268,21 +273,29 @@ def client_sources():
 
 def read_clients():
     """The registered scripts/taiga-mcp entries, as (client, scope, name, command, args, env),
-    plus the problems reading them: (entries, unreadable paths, every Codex server name)."""
+    plus the problems reading them: (entries, unreadable paths, every Codex server name, or None
+    when the Codex config could not be read)."""
     entries, unreadable, codex_names = [], [], set()
     for client, path, load in client_sources():
         if not path.is_file():
+            continue
+        if path.suffix == ".toml" and tomllib is None:
+            unreadable.append(f"{path} needs Python 3.11 or newer to read (no tomllib)")
+            codex_names = None
             continue
         try:
             tables = load(path.read_text())
         except (OSError, UnicodeDecodeError) as error:
             unreadable.append(f"{path} could not be read ({type(error).__name__})")
+            codex_names = None if client == "codex" else codex_names
             continue
-        except (json.JSONDecodeError, tomllib.TOMLDecodeError) as error:
+        except (json.JSONDecodeError, TOMLDecodeError) as error:
             unreadable.append(config_error(path, error))
+            codex_names = None if client == "codex" else codex_names
             continue
         except AttributeError:
             unreadable.append(f"{path} does not hold an object")
+            codex_names = None if client == "codex" else codex_names
             continue
         for scope, servers in tables:
             if not isinstance(servers, dict):
@@ -348,7 +361,12 @@ def check_clients(entries, unreadable, codex_names):
                      " the project entry wins in this repository")
     if project and not user:
         notes.append("no Claude user entry; this repository's .mcp.json covers Claude here")
-    if envtool["locate"]("codex") and "taiga-py" not in codex_names:
+    codex_launchers = {entry[2] for entry in entries if entry[0] == "codex"}
+    if codex_names is not None and "taiga-py" in codex_names - codex_launchers:
+        failed = True
+        notes.append("codex taiga-py does not run a scripts/taiga-mcp launcher")
+        next_lines.append("dv taiga-mcp install")
+    elif codex_names is not None and envtool["locate"]("codex") and "taiga-py" not in codex_names:
         failed = True
         notes.append("codex is installed but has no taiga-py entry")
         next_lines.append("dv taiga-mcp install")
@@ -448,6 +466,10 @@ def check_credentials(chosen, entries):
     if kind == "session" and not values.get("PANGOLIN_DASHBOARD_URL"):
         missing.append("PANGOLIN_DASHBOARD_URL")
         notes.append("PANGOLIN_SESSION_TOKEN needs PANGOLIN_DASHBOARD_URL")
+        next_lines.append(f"dv taiga-login {scope}")
+    elif kind == "session" and not valid_url(values["PANGOLIN_DASHBOARD_URL"]):
+        missing.append("PANGOLIN_DASHBOARD_URL")
+        notes.append("PANGOLIN_DASHBOARD_URL is not an http(s) URL with a host and a valid port")
         next_lines.append(f"dv taiga-login {scope}")
     if kind == "header tokens":
         for name in ("PANGOLIN_ACCESS_TOKEN_ID", "PANGOLIN_ACCESS_TOKEN"):
@@ -672,7 +694,12 @@ class Network:
             return None, outcome("fail", f"Taiga is behind Pangolin ({portal}) and there is no Pangolin"
                                          f" credential in the {self.source}", [self.login_fix], stage="pangolin")
         if self.kind == "session":
-            dashboard = origin(self.values.get("PANGOLIN_DASHBOARD_URL") or "")
+            dashboard = self.values.get("PANGOLIN_DASHBOARD_URL") or ""
+            if not valid_url(dashboard):
+                return None, outcome("fail", "PANGOLIN_DASHBOARD_URL is not an http(s) URL with a host"
+                                             " and a valid port",
+                                     [f"dv taiga-login {self.scope} --dashboard-url {portal}"], stage="pangolin")
+            dashboard = origin(dashboard)
             if dashboard != portal:
                 return None, outcome("fail", f"wrong dashboard: Pangolin redirects to {portal},"
                                              f" PANGOLIN_DASHBOARD_URL is {dashboard}",
@@ -1000,8 +1027,9 @@ def launchers(entries, scope):
         command, args = entry[3], entry[4]
         usable = Path(command).is_file() and os.access(command, os.X_OK) and args[:1] \
             and args[0] in check["LAUNCHER_MODES"]
-        if usable and (command, tuple(args)) not in seen:
-            seen.add((command, tuple(args)))
+        key = (command, tuple(args), tuple(sorted(entry[5].items())))
+        if usable and key not in seen:
+            seen.add(key)
             chosen.append((entry_label(entry), command, args, entry[5], None))
     own = str(ROOT / "scripts/taiga-mcp")
     if scope:

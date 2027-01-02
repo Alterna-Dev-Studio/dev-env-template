@@ -690,6 +690,12 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(self.row(result, "clients")[0], "fail", result.stdout)
         self.assertIn("next: dv taiga-mcp install", result.stdout)
 
+        self.register(codex='[mcp_servers.taiga-py]\ncommand = "npx"\nargs = ["taiga"]\n')
+        result = self.doctor()
+        self.assertEqual(self.row(result, "clients")[0], "fail", result.stdout)
+        self.assertIn("note: codex taiga-py does not run a scripts/taiga-mcp launcher", result.stdout)
+        self.assertIn("next: dv taiga-mcp install", result.stdout)
+
         (Path(self.path) / "codex").unlink()
         self.register(codex='[mcp_servers.taiga-py\ncommand = "env-SECRET-6"\n')
         result = self.doctor()
@@ -697,6 +703,18 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(self.row(result, "clients")[0], "unknown")
         self.assertRegex(result.stdout, r"note: .*/\.codex/config\.toml could not be parsed"
                                         r" \(line 1, column \d+\)")
+
+    def test_without_tomllib_the_codex_config_is_unknown(self):
+        self.stub("codex")
+        self.register(codex=f'[mcp_servers.taiga-py]\ncommand = "{self.copy / "scripts/taiga-mcp"}"\n')
+        script = str(self.copy / "scripts/doctor")
+        code = (f"import runpy, sys; sys.modules['tomllib'] = None; sys.argv = [{script!r}] + sys.argv[1:];"
+                f" runpy.run_path({script!r}, run_name='__main__')")
+        result = self.doctor(command=[sys.executable, "-c", code, "--resolver",
+                                      f"{self.doh.origin}/dns-query"])
+        self.assertEqual(self.row(result, "clients")[0], "unknown", result.stdout + result.stderr)
+        self.assertRegex(result.stdout, r"note: .*/\.codex/config\.toml needs Python 3\.11 or newer")
+        self.assertNotIn("has no taiga-py entry", result.stdout)
 
     def test_claude_config_dir_and_codex_home_redirect_the_reads(self):
         self.register(claude={"in-home": self.launcher("full")})
@@ -963,6 +981,15 @@ class DoctorTests(unittest.TestCase):
                       " PANGOLIN_DASHBOARD_URL is https://elsewhere.example", self.row(result, "proxy")[1])
         self.assertIn(f"next: dv taiga-login profile --dashboard-url {self.dashboard.origin}", result.stdout)
 
+        self.env["PANGOLIN_DASHBOARD_URL"] = "https://pangolin.example:notaport"
+        result = self.doctor(*args)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(self.row(result, "credentials")[0], "fail")
+        self.assertIn("note: PANGOLIN_DASHBOARD_URL is not an http(s) URL with a host and a valid port",
+                      result.stdout)
+        self.assertEqual(self.row(result, "proxy")[0], "fail")
+        self.assertIn("PANGOLIN_DASHBOARD_URL is not an http(s) URL", self.row(result, "proxy")[1])
+
         for name in ("PANGOLIN_SESSION_TOKEN", "PANGOLIN_DASHBOARD_URL"):
             del self.env[name]
         self.env.update(PANGOLIN_ACCESS_TOKEN_ID="id", PANGOLIN_ACCESS_TOKEN="tok-SECRET-2")
@@ -1136,6 +1163,15 @@ class DoctorTests(unittest.TestCase):
         label, summary = self.row(result, "mcp")
         self.assertEqual(label, "fail")
         self.assertIn("claude user taiga-py (full): the launcher exited: taiga-mcp: Install pytaiga-mcp", summary)
+
+        # The same command and mode with a different env is a different launcher to run.
+        self.register(claude={"taiga-py": self.launcher("full"),
+                              "taiga-novenv": self.launcher("full", env={"PYTAIGA_MCP_HOME": str(novenv)})})
+        result = self.doctor()
+        rows = [line[26:] for line in result.stdout.splitlines() if line.startswith("mcp  ")]
+        self.assertEqual(len(rows), 2, result.stdout)
+        self.assertEqual(rows[0], "claude user taiga-py (full): signed in")
+        self.assertIn("claude user taiga-novenv (full): the launcher exited", rows[1])
 
     def test_a_scope_no_client_uses_runs_this_clones_launcher(self):
         self.taiga_scope("project/solo")
