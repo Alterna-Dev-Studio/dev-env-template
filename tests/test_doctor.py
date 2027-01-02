@@ -117,7 +117,8 @@ STATE = {}
 
 def log(**entry):
     with open(os.environ["FAKE_MCP_LOG"], "a") as out:
-        out.write(json.dumps({"mode": MODE, **entry}) + "\\n")
+        out.write(json.dumps({"mode": MODE, "pinned": bool(os.environ.get("DV_PIN_HOSTS")),
+                              "pythonpath": os.environ.get("PYTHONPATH"), **entry}) + "\\n")
 
 
 def api(path, method="GET", payload=None):
@@ -767,6 +768,37 @@ class DoctorTests(unittest.TestCase):
                 if name == "header tokens":
                     self.assertIn("REST scripts that use taiga-session refuse header tokens", result.stdout)
 
+    def test_incomplete_pangolin_header_tokens_fail_with_the_missing_setting(self):
+        for present, absent in (("PANGOLIN_ACCESS_TOKEN_ID", "PANGOLIN_ACCESS_TOKEN"),
+                                ("PANGOLIN_ACCESS_TOKEN", "PANGOLIN_ACCESS_TOKEN_ID")):
+            with self.subTest(present):
+                env = {key: value for key, value in self.env.items() if not key.startswith("PANGOLIN_")}
+                self.env = {**env, present: "tok-SECRET-2"}
+                result = self.doctor()
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(self.row(result, "credentials")[0], "fail", result.stdout)
+                self.assertIn("note: Pangolin header tokens need both PANGOLIN_ACCESS_TOKEN_ID and"
+                              " PANGOLIN_ACCESS_TOKEN", result.stdout)
+                self.assertIn(f"next: dv set profile {absent}\n", result.stdout)
+
+    def test_a_malformed_taiga_url_fails_the_credentials_row_and_skips_the_connection(self):
+        self.env["TAIGA_API_URL"] = "http://localhost:bad"
+        result = self.doctor()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(self.row(result, "credentials")[0], "fail", result.stdout)
+        self.assertIn("note: TAIGA_API_URL is not an http(s) URL with a host and a valid port", result.stdout)
+        self.assertIn("next: correct TAIGA_API_URL in the environment, or unset it to use the vault",
+                      result.stdout)
+        self.assertEqual(self.row(result, "connection"),
+                         ("unknown", "not run: the credentials row has no complete Taiga login"))
+
+        self.without_taiga_env()
+        self.vault("profile", {"TAIGA_API_URL": "localhost/api/v1", "TAIGA_USERNAME": "jon",
+                               "TAIGA_PASSWORD": "pw-SECRET-1"})
+        result = self.doctor()
+        self.assertEqual(self.row(result, "credentials")[0], "fail", result.stdout)
+        self.assertIn("next: dv set profile TAIGA_API_URL\n", result.stdout)
+
     def test_vault_scopes_come_from_file_names_and_show_the_clients_that_use_them(self):
         self.vault("profile", {})
         self.vault("project/x", {"TAIGA_PASSWORD": "pw-SECRET-1"})
@@ -868,6 +900,24 @@ class DoctorTests(unittest.TestCase):
         # The MCP server behind the launcher's execv signed in through the pin too.
         self.assertTrue(self.seen("proxy", "/api/v1/auth", client="full"))
         self.assertFalse(self.seen("lan", "/__handshake"))
+
+    def test_the_pinned_path_bypasses_an_ambient_proxy_and_keeps_the_launchers_pythonpath(self):
+        args = self.public_proxy()
+        # The ambient proxy forwards to the LAN; a pinned request that used it would never reach the proxy.
+        self.env.update(http_proxy=self.lan.origin, HTTP_PROXY=self.lan.origin)
+        self.env.pop("no_proxy", None)
+        self.env.pop("NO_PROXY", None)
+        extra = str(self.tmp / "extra")
+        self.register(claude={"taiga-py": self.launcher("full", env={"PYTHONPATH": extra})})
+        result = self.doctor(*args)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(self.row(result, "proxy")[1].startswith("verified proxy access via"), result.stdout)
+        self.assertEqual(self.row(result, "mcp via proxy"), ("ok", "claude user taiga-py (full): signed in"))
+        self.assertTrue([r for r in self.seen("proxy", "/api/v1/auth") if "X-Fake-Mcp" not in r[3]])
+        self.assertTrue(self.seen("proxy", "/api/v1/auth", client="full"))
+        paths = {call["pinned"]: call["pythonpath"] for call in self.mcp_calls()}
+        self.assertEqual(paths[False], extra)
+        self.assertEqual(paths[True], os.pathsep.join([str(self.copy / "scripts/pin-resolve"), extra]))
 
     def test_off_the_lan_the_connection_is_the_proxy_path(self):
         args = self.public_proxy()

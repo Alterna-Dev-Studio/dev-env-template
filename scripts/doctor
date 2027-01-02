@@ -90,6 +90,8 @@ RESOLVERS = ("https://cloudflare-dns.com/dns-query", "https://dns.google/resolve
 NET_ERRORS = (urllib.error.URLError, OSError, http.client.HTTPException)
 # Children must not write bytecode caches into the checkout: doctor changes nothing.
 CHILD_ENV = {"PYTHONDONTWRITEBYTECODE": "1"}
+# Proxy settings a pinned request or child must not use (compared in lower case).
+PROXY_NAMES = ("http_proxy", "https_proxy", "all_proxy")
 MCP_TOOLS = {"full": ("get_default_session", "get_project", "get_project_by_slug"),
              "workflow": ("get_default_session", "get_project_overview")}
 # Exceptions update-check's own main catches; doctor reports them as an unknown row.
@@ -356,6 +358,16 @@ def check_clients(entries, unreadable, codex_names):
     return Row("clients", level, summary, notes, list(dict.fromkeys(next_lines)))
 
 
+def valid_url(url):
+    """True for an http(s) URL with a host and, if it has one, a numeric port."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        parts.port
+    except ValueError:
+        return False
+    return parts.scheme.lower() in ("http", "https") and bool(parts.hostname)
+
+
 def origin(url):
     """scheme://host[:port] of a URL, without userinfo, path or query."""
     parts = urllib.parse.urlsplit(url)
@@ -397,7 +409,8 @@ def select_credentials(scope, report):
     values = chosen["values"]
     scrub_values(report, values)
     chosen["kind"] = pangolin_kind(values)
-    chosen["complete"] = chosen["error"] is None and all(values.get(name) for name in TAIGA_NAMES)
+    chosen["complete"] = chosen["error"] is None and all(values.get(name) for name in TAIGA_NAMES) \
+        and valid_url(values["TAIGA_API_URL"])
     return chosen
 
 
@@ -424,13 +437,24 @@ def check_credentials(chosen, entries):
     kind = chosen["kind"]
     summary = f"{chosen['source']} ({names}); Pangolin: {kind}"
     notes, next_lines = [], [f"dv set {scope} {name}" for name in missing]
-    if values.get("TAIGA_API_URL"):
-        notes.append(f"Taiga at {origin(values['TAIGA_API_URL'])}")
+    url = values.get("TAIGA_API_URL")
+    if url and valid_url(url):
+        notes.append(f"Taiga at {origin(url)}")
+    elif url:
+        missing.append("TAIGA_API_URL")
+        notes.append("TAIGA_API_URL is not an http(s) URL with a host and a valid port")
+        next_lines.append("correct TAIGA_API_URL in the environment, or unset it to use the vault"
+                          if chosen["scope"] is None else f"dv set {scope} TAIGA_API_URL")
     if kind == "session" and not values.get("PANGOLIN_DASHBOARD_URL"):
         missing.append("PANGOLIN_DASHBOARD_URL")
         notes.append("PANGOLIN_SESSION_TOKEN needs PANGOLIN_DASHBOARD_URL")
         next_lines.append(f"dv taiga-login {scope}")
     if kind == "header tokens":
+        for name in ("PANGOLIN_ACCESS_TOKEN_ID", "PANGOLIN_ACCESS_TOKEN"):
+            if not values.get(name):
+                missing.append(name)
+                notes.append("Pangolin header tokens need both PANGOLIN_ACCESS_TOKEN_ID and PANGOLIN_ACCESS_TOKEN")
+                next_lines.append(f"dv set {scope} {name}")
         notes.append("REST scripts that use taiga-session refuse header tokens;"
                      " dv taiga-login stores a session they can use")
     # Each launcher reads the vault of its own clone; only this clone's are listed here.
@@ -478,6 +502,9 @@ class Reply:
 def fetch(url, timeout, method="GET", payload=None, headers=None, cookies=None, pin=None):
     """One HTTP request with redirects off, inside the resolver pin when one is given."""
     handlers = [NoRedirect] + ([urllib.request.HTTPCookieProcessor(cookies)] if cookies is not None else [])
+    if pin:
+        # An ambient HTTP(S)_PROXY would resolve the host itself and bypass the pin.
+        handlers.append(urllib.request.ProxyHandler({}))
     data = json.dumps(payload).encode() if payload is not None else None
     request = urllib.request.Request(url, data=data, method=method, headers=headers or {})
     with resolve["pinned"](pin) if pin else contextlib.nullcontext():
@@ -551,10 +578,13 @@ class Network:
         self.jars = 0
         self.others = None
 
-    def pin_env(self, pin):
-        old = os.environ.get("PYTHONPATH")
+    def pin_env(self, pin, env):
+        """`env` for a child that must take the pinned path: the pin module ahead of its own
+        PYTHONPATH, and no ambient proxy that would resolve the host instead of the pin."""
+        env = {key: value for key, value in env.items() if key.lower() not in PROXY_NAMES}
+        old = env.get("PYTHONPATH")
         path = str(ROOT / "scripts/pin-resolve") + (os.pathsep + old if old else "")
-        return {"PYTHONPATH": path, "DV_PIN_HOSTS": resolve["format_pins"](pin)}
+        return {**env, "PYTHONPATH": path, "DV_PIN_HOSTS": resolve["format_pins"](pin)}
 
     def show(self, address):
         host, port = address
@@ -612,7 +642,7 @@ class Network:
         env = {**os.environ, **CHILD_ENV,
                **{name: self.values.get(name, "") for name in TAIGA_NAMES + PANGOLIN_NAMES}}
         if pin:
-            env.update(self.pin_env(pin))
+            env = self.pin_env(pin, env)
         command = [str(ROOT / "scripts/taiga-session"), "--cookie-jar", str(jar)]
         try:
             process = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -811,7 +841,8 @@ class Network:
     def scopes_for(self, wanted_origin, slug=None):
         return [scope for scope, values in self.other_scopes().items()
                 if (slug and scope == f"project/{slug}")
-                or (values.get("TAIGA_API_URL") and origin(values["TAIGA_API_URL"]) == wanted_origin)]
+                or (valid_url(values.get("TAIGA_API_URL") or "")
+                    and origin(values["TAIGA_API_URL"]) == wanted_origin)]
 
     def check_project(self):
         value = self.args.project
@@ -863,6 +894,8 @@ def first_line(text):
 def project_target(value):
     """(origin or None, "id"|"slug", identifier), or None for a URL that names no project."""
     if re.match(r"^[a-z][a-z0-9+.-]*://", value, re.IGNORECASE):
+        if not valid_url(value):
+            return None
         parts = urllib.parse.urlsplit(value)
         found = re.match(r"^/project/([^/]+)", parts.path)
         return (origin(value), "slug", found.group(1)) if found else None
@@ -995,7 +1028,7 @@ def run_mcp(name, launcher, args, network, update_next, pin=None):
     notes = [note] if note else []
     full_env = {**os.environ, **CHILD_ENV, **env}
     if pin:
-        full_env.update(network.pin_env(pin))
+        full_env = network.pin_env(pin, full_env)
     client = None
     try:
         client = McpClient([command, *launch_args], full_env, args.timeout)
