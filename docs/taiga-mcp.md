@@ -56,7 +56,10 @@ the same version number. The `taiga-mcp` line shows one of these statuses:
   checkout, or the upstream couldn't be reached in time. The note says which.
 
 A detached HEAD is compared with origin's default branch and noted as `pinned at <commit>`.
-A branch with no upstream is compared with origin's default branch too. Uncommitted changes
+A branch with no upstream is compared with origin's default branch too; because `git pull` has
+no tracking branch to use there, the suggested update is
+`git -C <checkout> fetch origin <branch> && git -C <checkout> merge --ff-only origin/<branch>`.
+Uncommitted changes
 add a note and don't change the status.
 
 `dv taiga-mcp install` alone doesn't move the checkout to a newer commit; it only syncs the

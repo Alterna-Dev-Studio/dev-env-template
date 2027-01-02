@@ -26,11 +26,16 @@ import math
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import subprocess
 import sys
 import tempfile
-import tomllib
+
+try:
+    import tomllib
+except ImportError:  # Python 3.10 and older: mcp_version() falls back to a line scan.
+    tomllib = None
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_TEMPLATE_URL = "https://github.com/Alterna-Dev-Studio/dev-env-template.git"
@@ -231,10 +236,26 @@ def check_template(repo=ROOT, url=None, ref="main", timeout=DEFAULT_TIMEOUT):
 
 
 def mcp_version(text):
+    if tomllib is None:
+        return project_version(text)
     try:
         return tomllib.loads(text).get("project", {}).get("version")
     except (tomllib.TOMLDecodeError, AttributeError):
         return None
+
+
+def project_version(text):
+    """The [project] table's `version = "..."` line, for Pythons without tomllib."""
+    table = None
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("["):
+            table = line
+        elif table == "[project]":
+            match = re.fullmatch(r"""version\s*=\s*(["'])([^"']*)\1\s*(#.*)?""", line)
+            if match:
+                return match.group(2)
+    return None
 
 
 def default_branch(home, url, timeout=DEFAULT_TIMEOUT):
@@ -311,8 +332,9 @@ def check_taiga_mcp(home=None, timeout=DEFAULT_TIMEOUT):
         result["local_version"] = mcp_version((home / "pyproject.toml").read_text())
         branch = output(home, "symbolic-ref", "-q", "--short", "HEAD", timeout=timeout)
         detached = branch is None
-        if branch and output(home, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}",
-                             timeout=timeout):
+        upstream_set = bool(branch and output(home, "rev-parse", "--abbrev-ref", "--symbolic-full-name",
+                                              "@{upstream}", timeout=timeout))
+        if upstream_set:
             remote_name = output(home, "config", f"branch.{branch}.remote", timeout=timeout)
             ref = re.sub(r"^refs/heads/", "",
                          output(home, "config", f"branch.{branch}.merge", timeout=timeout) or "")
@@ -347,14 +369,21 @@ def check_taiga_mcp(home=None, timeout=DEFAULT_TIMEOUT):
             if git(home, "diff", "--quiet", local, remote, "--", "uv.lock", git_dir=tmp,
                    timeout=timeout).returncode == 1:
                 result["notes"].append("uv.lock differs; dependencies need a sync after updating")
+            quoted = shlex.quote(str(home))
             if status == "behind":
-                pull = f"git -C {home} pull --ff-only && dv taiga-mcp install"
                 if detached:
-                    pull = f"git -C {home} switch {ref} && {pull}"
-                result["next"] += [pull, "restart Claude Code / Codex"]
+                    pull = f"git -C {quoted} switch {shlex.quote(ref)} && git -C {quoted} pull --ff-only"
+                elif upstream_set:
+                    pull = f"git -C {quoted} pull --ff-only"
+                else:
+                    # `pull` refuses a branch with no tracking information, so name the remote ref.
+                    pull = (f"git -C {quoted} fetch {shlex.quote(remote_name)} {shlex.quote(ref)}"
+                            f" && git -C {quoted} merge --ff-only {shlex.quote(upstream)}")
+                result["next"] += [f"{pull} && dv taiga-mcp install", "restart Claude Code / Codex"]
             elif status == "diverged":
                 result["next"].append(f"local commits differ from {upstream}; reconcile them by hand"
-                                      f" (git -C {home} log --oneline --left-right HEAD...{upstream})")
+                                      f" (git -C {quoted} log --oneline --left-right"
+                                      f" {shlex.quote('HEAD...' + upstream)})")
     except Unavailable as error:
         result["status"] = "unavailable"
         result["notes"].append(str(error))

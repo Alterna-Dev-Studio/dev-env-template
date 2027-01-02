@@ -11,6 +11,7 @@ from pathlib import Path
 import runpy
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -135,6 +136,17 @@ class UpdateCheckTests(unittest.TestCase):
             if text.startswith(component + " "):
                 return text.split()
         self.fail(f"no {component} line in:\n{result.stdout}")
+
+    def run_suggested_update(self, result):
+        """Run the taiga-mcp `next:` git commands in a shell, as a user pasting them would."""
+        lines = [text.split("next: ", 1)[1] for text in result.stdout.splitlines()
+                 if "next: git -C" in text]
+        self.assertEqual(len(lines), 1, result.stdout)
+        command = lines[0].removesuffix(" && dv taiga-mcp install")
+        self.assertNotEqual(command, lines[0], "the update ends with dv taiga-mcp install")
+        run = subprocess.run(["bash", "-c", command], cwd=self.tmp, env=self.env, text=True,
+                             capture_output=True)
+        self.assertEqual(run.returncode, 0, f"{command}\n{run.stderr}")
 
     def test_current_linked_copy_exits_0(self):
         copy = self.linked_copy()
@@ -463,11 +475,38 @@ class UpdateCheckTests(unittest.TestCase):
     def test_branch_without_upstream_is_compared_with_origin(self):
         copy = self.linked_copy()
         self.git(self.mcp, "switch", "-q", "-c", "local-work")
-        self.fork_commit("src/server_full.py", "upstream change\n")
+        remote = self.fork_commit("src/server_full.py", "upstream change\n")
 
         result = self.check(copy)
         self.assertEqual(self.line(result, "taiga-mcp")[1], "behind", result.stdout + result.stderr)
         self.assertIn("branch local-work has no upstream; compared with origin/main", result.stdout)
+        self.assertNotIn("pull --ff-only", result.stdout)
+        self.assertIn(f"next: git -C {self.mcp} fetch origin main && git -C {self.mcp} merge --ff-only"
+                      " origin/main && dv taiga-mcp install", result.stdout)
+        self.run_suggested_update(result)
+        self.assertEqual(self.git(self.mcp, "rev-parse", "HEAD"), remote)
+
+    def test_suggested_commands_quote_an_mcp_path_with_spaces(self):
+        copy = self.linked_copy()
+        spaced = self.tmp / "my mcp"
+        self.git(self.tmp, "clone", "-q", str(self.fork), str(spaced))
+        self.add_venv(spaced)
+        self.env["PYTAIGA_MCP_HOME"] = str(spaced)
+        self.watched.append(spaced)
+        remote = self.fork_commit("src/server_full.py", "upstream change\n")
+
+        result = self.check(copy)
+        self.assertEqual(self.line(result, "taiga-mcp")[1], "behind", result.stdout + result.stderr)
+        self.assertIn(f"next: git -C '{spaced}' pull --ff-only && dv taiga-mcp install", result.stdout)
+        self.run_suggested_update(result)
+        self.assertEqual(self.git(spaced, "rev-parse", "HEAD"), remote)
+
+        (spaced / "local.txt").write_text("mine\n")
+        self.commit(spaced, "local change")
+        self.fork_commit("src/server_workflow.py", "another upstream change\n")
+        result = self.check(copy)
+        self.assertEqual(self.line(result, "taiga-mcp")[1], "diverged", result.stdout + result.stderr)
+        self.assertIn(f"git -C '{spaced}' log --oneline --left-right HEAD...origin/main", result.stdout)
 
     def test_dirty_mcp_checkout_adds_a_note_only(self):
         copy = self.linked_copy()
@@ -592,6 +631,17 @@ class UpdateCheckTests(unittest.TestCase):
         result = self.check(copy)
         self.assertEqual(self.line(result, "taiga-mcp")[1], "behind", result.stdout + result.stderr)
         self.assertIn("uv.lock differs", result.stdout)
+
+    def test_versions_are_read_without_tomllib(self):
+        """Python 3.10 has no tomllib; the check must still load and read pyproject versions."""
+        with mock.patch.dict(sys.modules, {"tomllib": None}):
+            module = runpy.run_path(str(ROOT / "scripts/update-check"))
+        self.assertIsNone(module["tomllib"])
+        mcp_version = module["mcp_version"]
+        self.assertEqual(mcp_version('[project]\nname = "pytaiga-mcp"\nversion = "2.1.6"\n'), "2.1.6")
+        self.assertEqual(mcp_version("[project]\nversion='3.0'  # pinned\n"), "3.0")
+        self.assertIsNone(mcp_version('[tool.uv]\nversion = "9.9"\n[project]\nname = "x"\n'))
+        self.assertIsNone(mcp_version("not toml at all"))
 
 
 if __name__ == "__main__":
