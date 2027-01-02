@@ -39,6 +39,7 @@ from pathlib import Path
 import queue
 import re
 import runpy
+import shlex
 import signal
 import socket
 import ssl
@@ -170,12 +171,17 @@ def check_tools():
     return Row("tools", "ok", f"{present}; {', '.join(optional)}")
 
 
+def sh(*tokens):
+    """A copy-paste shell command with every dynamic token quoted."""
+    return " ".join(shlex.quote(str(token)) for token in tokens)
+
+
 def check_launcher():
     launcher = ROOT / "scripts/taiga-mcp"
     if launcher.is_file() and os.access(launcher, os.X_OK):
         return Row("launcher", "ok", str(launcher))
     return Row("launcher", "fail", f"{launcher} is missing or not executable",
-               next=[f"git -C {ROOT} checkout -- scripts/taiga-mcp && chmod +x {launcher}"])
+               next=[f"{sh('git', '-C', ROOT)} checkout -- scripts/taiga-mcp && {sh('chmod', '+x', launcher)}"])
 
 
 def run_update_check(name, function, *args, **kwargs):
@@ -226,7 +232,7 @@ def check_capabilities(result, kind=None):
         # The stale-MCP case: the credentials need something this checkout predates.
         return Row("capabilities", "fail", summary,
                    [f"the Pangolin {kind} credentials need {', '.join(lacking)}, which this checkout lacks"],
-                   result["next"] or [f"git -C {home} pull --ff-only && dv taiga-mcp install"])
+                   result["next"] or [f"{sh('git', '-C', home)} pull --ff-only && dv taiga-mcp install"])
     return Row("capabilities", "ok", summary)
 
 
@@ -317,6 +323,23 @@ def read_clients():
     return entries, unreadable, codex_names
 
 
+def valid_args(args):
+    """The launcher's own usage: workflow|full, then optionally one vault scope."""
+    return 1 <= len(args) <= 2 and args[0] in check["LAUNCHER_MODES"] \
+        and (len(args) == 1 or bool(envtool["SCOPE"].fullmatch(args[1])))
+
+
+def shown_args(args):
+    """The arguments as doctor may print them: a mode and a scope, anything else redacted,
+    since a malformed registration could hold a password or token."""
+    if valid_args(args):
+        return list(args)
+    mode = [args[0]] if args and args[0] in check["LAUNCHER_MODES"] else []
+    scope = [args[1]] if mode and len(args) > 1 and envtool["SCOPE"].fullmatch(args[1]) else []
+    hidden = len(args) - len(mode) - len(scope)
+    return mode + scope + ([f"<{hidden} argument{'s' if hidden != 1 else ''} not shown>"] if hidden else [])
+
+
 def entry_label(entry):
     client, scope, name = entry[:3]
     return f"{client} {scope} {name}"
@@ -327,9 +350,11 @@ def entry_fix(entry):
     if client == "codex":
         return "dv taiga-mcp install"
     if scope == "project":
-        return f"git -C {ROOT} checkout -- .mcp.json scripts/taiga-mcp"
-    return (f"claude mcp remove -s {scope} {name} && claude mcp add -s {scope} {name} --"
-            f" {ROOT / 'scripts/taiga-mcp'} {' '.join(args) or 'workflow'}")
+        return f"{sh('git', '-C', ROOT)} checkout -- .mcp.json scripts/taiga-mcp"
+    mode = args[0] if args and args[0] in check["LAUNCHER_MODES"] else "workflow"
+    vault = args[1:2] if len(args) > 1 and envtool["SCOPE"].fullmatch(args[1]) else []
+    return (f"{sh('claude', 'mcp', 'remove', '-s', scope, name)} &&"
+            f" {sh('claude', 'mcp', 'add', '-s', scope, name, '--', ROOT / 'scripts/taiga-mcp', mode, *vault)}")
 
 
 def check_clients(entries, unreadable, codex_names):
@@ -338,14 +363,15 @@ def check_clients(entries, unreadable, codex_names):
     for entry in entries:
         client, scope, name, command, args, env = entry
         label = entry_label(entry)
-        lines.append(f"{label}: {' '.join([command, *args])}")
+        lines.append(f"{label}: {' '.join([command, *shown_args(args)])}")
         if not (Path(command).is_file() and os.access(command, os.X_OK)):
             failed = True
             notes.append(f"{label}: {command} is not an executable file")
             next_lines.append(entry_fix(entry))
-        if not args or args[0] not in check["LAUNCHER_MODES"]:
+        if not valid_args(args):
             failed = True
-            notes.append(f"{label}: the first argument must be workflow or full, not {' '.join(args[:1]) or 'nothing'}")
+            notes.append(f"{label}: the arguments must be workflow or full, then optionally"
+                         f" {envtool['SCOPE_HELP']}")
             next_lines.append(entry_fix(entry))
         if credentials := sorted(key for key in env if key.startswith(("TAIGA_", "PANGOLIN_"))):
             failed = True
@@ -442,6 +468,18 @@ def vault_scopes():
     return found
 
 
+ENVIRONMENT_FIX = ", or unset TAIGA_API_URL, TAIGA_USERNAME and TAIGA_PASSWORD to use the vault"
+
+
+def pangolin_fix(chosen, dashboard=None):
+    """The command that renews the Pangolin credential where the launcher reads it: the vault
+    scope, or the environment when that is the source (a vault login would go unused)."""
+    if chosen["scope"] is None:
+        what = f"set PANGOLIN_DASHBOARD_URL to {dashboard}" if dashboard else "set or renew the PANGOLIN_* settings"
+        return f"{what} in the environment{ENVIRONMENT_FIX}"
+    return sh("dv", "taiga-login", chosen["scope"], *(["--dashboard-url", dashboard] if dashboard else []))
+
+
 def check_credentials(chosen, entries):
     scope = chosen["scope"] or "profile"
     values = chosen["values"]
@@ -466,11 +504,11 @@ def check_credentials(chosen, entries):
     if kind == "session" and not values.get("PANGOLIN_DASHBOARD_URL"):
         missing.append("PANGOLIN_DASHBOARD_URL")
         notes.append("PANGOLIN_SESSION_TOKEN needs PANGOLIN_DASHBOARD_URL")
-        next_lines.append(f"dv taiga-login {scope}")
+        next_lines.append(pangolin_fix(chosen))
     elif kind == "session" and not valid_url(values["PANGOLIN_DASHBOARD_URL"]):
         missing.append("PANGOLIN_DASHBOARD_URL")
         notes.append("PANGOLIN_DASHBOARD_URL is not an http(s) URL with a host and a valid port")
-        next_lines.append(f"dv taiga-login {scope}")
+        next_lines.append(pangolin_fix(chosen))
     if kind == "header tokens":
         for name in ("PANGOLIN_ACCESS_TOKEN_ID", "PANGOLIN_ACCESS_TOKEN"):
             if not values.get(name):
@@ -483,6 +521,8 @@ def check_credentials(chosen, entries):
     users = {}
     for entry in entries:
         args, clone = entry[4], Path(entry[3]).resolve().parent.parent
+        if not valid_args(args):
+            continue  # the clients row fails it; its arguments are not shown
         named = args[1] if len(args) > 1 else None
         if clone == ROOT:
             users.setdefault(named, []).append(entry_label(entry))
@@ -549,7 +589,10 @@ def portal_of(reply):
     if reply.status in REDIRECTS:
         target = urllib.parse.urlsplit(reply.headers.get("Location", ""))
         if target.path.startswith("/auth/resource/"):
-            return f"{target.scheme}://{target.netloc}"
+            try:
+                return origin(target.geturl()) if target.hostname else None
+            except ValueError:  # a port that is not a number
+                return None
     return None
 
 
@@ -592,7 +635,7 @@ class Network:
         parts = urllib.parse.urlsplit(self.base)
         self.host = (parts.hostname or "").lower()
         self.port = parts.port or (443 if parts.scheme == "https" else 80)
-        self.login_fix = f"dv taiga-login {self.scope}"
+        self.login_fix = pangolin_fix(chosen)
         self.via = None          # "direct" or "pangolin" once the connection answered
         self.client = None       # the Taiga client the login and project checks use
         self.signed_in = None    # the login outcome through the connection's path
@@ -612,6 +655,11 @@ class Network:
         host, port = address
         host = f"[{host}]" if ":" in host else host
         return host if port == self.port else f"{host}:{port}"
+
+    def url_fix(self):
+        if self.chosen["scope"] is None:
+            return "correct TAIGA_API_URL in the environment, or unset it to use the vault"
+        return f"dv set {self.scope} TAIGA_API_URL"
 
     def password_fix(self):
         if self.chosen["scope"] is None:
@@ -652,7 +700,7 @@ class Network:
             return outcome("fail", f"Taiga answered HTTP {reply.status} (a service error)", stage="taiga")
         if reply.status == 404 or body is None:
             return outcome("fail", "TAIGA_API_URL does not look like a Taiga API (wrong instance or URL)",
-                           [f"dv set {self.scope} TAIGA_API_URL"], stage="taiga")
+                           [self.url_fix()], stage="taiga")
         return outcome("fail", f"unexpected HTTP {reply.status} from /api/v1/auth", stage="taiga")
 
     # -- the Pangolin pass: get through Pangolin the way the MCP server does, then sign in --
@@ -698,12 +746,12 @@ class Network:
             if not valid_url(dashboard):
                 return None, outcome("fail", "PANGOLIN_DASHBOARD_URL is not an http(s) URL with a host"
                                              " and a valid port",
-                                     [f"dv taiga-login {self.scope} --dashboard-url {portal}"], stage="pangolin")
+                                     [pangolin_fix(self.chosen, portal)], stage="pangolin")
             dashboard = origin(dashboard)
             if dashboard != portal:
                 return None, outcome("fail", f"wrong dashboard: Pangolin redirects to {portal},"
                                              f" PANGOLIN_DASHBOARD_URL is {dashboard}",
-                                     [f"dv taiga-login {self.scope} --dashboard-url {portal}"], stage="pangolin")
+                                     [pangolin_fix(self.chosen, portal)], stage="pangolin")
         if self.kind == "header tokens":
             client = Taiga(self.base, self.args.timeout, pin, headers={
                 "P-Access-Token-Id": self.values.get("PANGOLIN_ACCESS_TOKEN_ID", ""),
@@ -881,7 +929,7 @@ class Network:
         if where and where != self.origin:
             tries = self.scopes_for(where)
             return Row("project", "fail", f"wrong instance: the project is on {where}, {self.source} uses {self.origin}",
-                       next=[f"dv doctor --scope {scope} --project {ident}" for scope in tries]
+                       next=[sh("dv", "doctor", "--scope", scope, "--project", ident) for scope in tries]
                        or [f"add a vault scope for {where}: dv set project/NAME TAIGA_API_URL"])
         if not (self.signed_in and self.signed_in["level"] == "ok"):
             return Row("project", "unknown", "not run: not signed in (see the login row)")
@@ -898,7 +946,7 @@ class Network:
         if reply.status == 404:
             slug = ident if kind == "slug" else None
             return Row("project", "fail", f"{ident}: not found, or account {username} cannot see it",
-                       next=[f"dv doctor --scope {scope} --project {ident}"
+                       next=[sh("dv", "doctor", "--scope", scope, "--project", ident)
                              for scope in self.scopes_for(self.origin, slug)] + ["check the slug or ID"])
         if reply.status in (401, 403):
             return Row("project", "fail", f"{ident}: Taiga answered HTTP {reply.status}"
@@ -1184,7 +1232,8 @@ def run(args, report):
     report.add(check_clients(entries, unreadable, codex_names))
     report.add(check_credentials(chosen, entries))
     update_next = (mcp or {}).get("next") or \
-        [f"git -C {(mcp or {}).get('path', '<checkout>')} pull --ff-only && dv taiga-mcp install"]
+        [f"{sh('git', '-C', mcp['path']) if mcp and mcp.get('path') else 'git -C <checkout>'}"
+         " pull --ff-only && dv taiga-mcp install"]
     if not chosen["complete"]:
         reason = "not run: the credentials row has no complete Taiga login"
         for name in ("connection", "proxy", "login") + (("project",) if args.project else ()) + ("mcp",):

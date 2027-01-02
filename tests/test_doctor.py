@@ -199,6 +199,10 @@ main()
 PROJECT = {"id": 39, "slug": "alterna-dev-studio", "name": "Alterna Dev Studio"}
 
 
+ENV_PANGOLIN_FIX = ("set or renew the PANGOLIN_* settings in the environment,"
+                    " or unset TAIGA_API_URL, TAIGA_USERNAME and TAIGA_PASSWORD to use the vault")
+
+
 class Fake:
     """A loopback HTTP(S) server that records (server, method, path, headers, body)."""
 
@@ -676,12 +680,29 @@ class DoctorTests(unittest.TestCase):
                       result.stdout)
         self.assertIn(f"next: claude mcp remove -s user gone && claude mcp add -s user gone --"
                       f" {self.copy / 'scripts/taiga-mcp'} full", result.stdout)
-        self.assertIn("note: claude user mode: the first argument must be workflow or full, not stdio",
+        self.assertIn("note: claude user mode: the arguments must be workflow or full, then optionally"
+                      " profile or project/<name>", result.stdout)
+        self.assertIn(f"claude user mode: {self.copy / 'scripts/taiga-mcp'} <1 argument not shown>\n",
                       result.stdout)
         self.assertIn("note: claude user creds: its env sets PANGOLIN_SESSION_TOKEN, TAIGA_PASSWORD",
                       result.stdout)
         self.assertIn("next: remove PANGOLIN_SESSION_TOKEN, TAIGA_PASSWORD from the claude user creds env",
                       result.stdout)
+
+    def test_arbitrary_launcher_arguments_are_not_printed_and_fixes_are_quoted(self):
+        self.register(claude={"odd name": self.launcher("full", "--password=arg-SECRET-8"),
+                              "extra": self.launcher("workflow", "profile", "token-SECRET-9")})
+        result = self.doctor()
+        self.assertEqual(self.row(result, "clients")[0], "fail", result.stdout)
+        self.assertNotIn("arg-SECRET-8", result.stdout + result.stderr)
+        self.assertNotIn("token-SECRET-9", result.stdout + result.stderr)
+        launcher = self.copy / "scripts/taiga-mcp"
+        self.assertIn(f"claude user odd name: {launcher} full <1 argument not shown>\n", result.stdout)
+        self.assertIn(f"claude user extra: {launcher} workflow profile <1 argument not shown>\n", result.stdout)
+        self.assertIn(f"next: claude mcp remove -s user 'odd name' && claude mcp add -s user 'odd name' --"
+                      f" {launcher} full\n", result.stdout)
+        self.assertIn(f"next: claude mcp remove -s user extra && claude mcp add -s user extra --"
+                      f" {launcher} workflow profile\n", result.stdout)
 
     def test_codex_without_a_taiga_py_entry_fails_and_a_malformed_config_is_unknown(self):
         self.stub("codex")
@@ -782,7 +803,7 @@ class DoctorTests(unittest.TestCase):
                                 summary)
                 if level == "fail":
                     self.assertIn("note: PANGOLIN_SESSION_TOKEN needs PANGOLIN_DASHBOARD_URL", result.stdout)
-                    self.assertIn("next: dv taiga-login profile", result.stdout)
+                    self.assertIn(f"next: {ENV_PANGOLIN_FIX}", result.stdout)
                 if name == "header tokens":
                     self.assertIn("REST scripts that use taiga-session refuse header tokens", result.stdout)
 
@@ -959,7 +980,7 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(label, "fail")
         self.assertTrue(summary.endswith(": pangolin_cookies: Pangolin session expired or has no access to this"
                                          " resource; sign in again with dv taiga-login (or pangolin-login)"), summary)
-        self.assertIn("next: dv taiga-login profile\n", result.stdout)
+        self.assertIn(f"next: {ENV_PANGOLIN_FIX}\n", result.stdout)
         self.assertEqual(self.row(result, "mcp via proxy")[0], "fail")
 
         self.env["TAIGA_API_URL"] = f"http://localhost:{self.proxy.port}"
@@ -973,13 +994,15 @@ class DoctorTests(unittest.TestCase):
         result = self.doctor(*args)
         self.assertEqual(self.row(result, "proxy")[0], "fail", result.stdout)
         self.assertIn("there is no Pangolin credential in the environment", self.row(result, "proxy")[1])
-        self.assertIn("next: dv taiga-login profile\n", result.stdout)
+        self.assertIn(f"next: {ENV_PANGOLIN_FIX}\n", result.stdout)
+        self.assertNotIn("dv taiga-login", result.stdout.split("\nproxy ")[1])
 
         self.env.update(PANGOLIN_SESSION_TOKEN="tok-SECRET-2", PANGOLIN_DASHBOARD_URL="https://elsewhere.example")
         result = self.doctor(*args)
         self.assertIn(f"wrong dashboard: Pangolin redirects to {self.dashboard.origin},"
                       " PANGOLIN_DASHBOARD_URL is https://elsewhere.example", self.row(result, "proxy")[1])
-        self.assertIn(f"next: dv taiga-login profile --dashboard-url {self.dashboard.origin}", result.stdout)
+        self.assertIn(f"next: set PANGOLIN_DASHBOARD_URL to {self.dashboard.origin} in the environment,"
+                      " or unset TAIGA_API_URL, TAIGA_USERNAME and TAIGA_PASSWORD to use the vault", result.stdout)
 
         self.env["PANGOLIN_DASHBOARD_URL"] = "https://pangolin.example:notaport"
         result = self.doctor(*args)
@@ -1002,12 +1025,29 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(self.seen("dashboard"), [])
         self.assertFalse([r for r in self.seen("lan") if "P-Access-Token" in r[3] and r[2] == "/"])
 
+    def test_a_vault_sourced_pangolin_failure_names_the_vault_scope(self):
+        args = self.public_proxy(kind="none")
+        self.taiga_scope("project/v")
+        result = self.doctor("--scope", "project/v", *args)
+        self.assertEqual(self.row(result, "proxy")[0], "fail", result.stdout)
+        self.assertIn("there is no Pangolin credential in the vault scope project/v", self.row(result, "proxy")[1])
+        self.assertIn("next: dv taiga-login project/v\n", result.stdout)
+
+    def test_a_redirect_with_userinfo_prints_only_the_dashboard_origin(self):
+        args = self.public_proxy(kind="none")
+        self.proxy.dashboard = f"http://someone:pw-SECRET-7@127.0.0.1:{self.dashboard.port}"
+        result = self.doctor(*args)
+        self.assertEqual(self.row(result, "proxy")[0], "fail", result.stdout)
+        self.assertIn(f"through {self.dashboard.origin}:", self.row(result, "proxy")[1])
+        self.assertNotIn("pw-SECRET-7", result.stdout + result.stderr)
+        self.assertNotIn("someone", result.stdout + result.stderr)
+
     def test_login_failures_say_who_refused(self):
-        cases = ((401, None, "Pangolin refused the request (session expired or no access)", "dv taiga-login profile"),
+        cases = ((401, None, "Pangolin refused the request (session expired or no access)", ENV_PANGOLIN_FIX),
                  (401, {"detail": "No active account"}, "Taiga rejected the username or password from environment",
                   "correct TAIGA_USERNAME or TAIGA_PASSWORD in the environment"),
                  (404, "<html>not here</html>", "TAIGA_API_URL does not look like a Taiga API (wrong instance or URL)",
-                  "dv set profile TAIGA_API_URL"),
+                  "correct TAIGA_API_URL in the environment, or unset it to use the vault"),
                  (502, "<html>bad gateway</html>", "Taiga answered HTTP 502 (a service error)", None))
         for status, body, message, fix in cases:
             with self.subTest(status=status, body=body):

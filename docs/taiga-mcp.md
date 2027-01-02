@@ -213,7 +213,8 @@ credentials.
 failure naming the command that fixes it. It changes nothing: no configuration, vault, client
 registration, checkout or stored credential. It never prints a password, a Pangolin token, a
 cookie, the Taiga auth token or an MCP session ID; as a second guard, any such value that
-reached a message is printed as `***`.
+reached a message is printed as `***`. Each `next:` line quotes its paths and names for the shell, and when the
+credentials come from the environment it says to fix the environment, not a vault scope.
 
 ```
 dv doctor [--scope SCOPE] [--project SLUG|ID|URL] [--timeout SECONDS]
@@ -248,8 +249,9 @@ dv doctor [--scope SCOPE] [--project SLUG|ID|URL] [--timeout SECONDS]
 - `clients`: every Claude Code (`.mcp.json` in this repository, `~/.claude.json` user and
   local entries, or `$CLAUDE_CONFIG_DIR/.claude.json`) and Codex (`~/.codex/config.toml`, or
   `$CODEX_HOME/config.toml`) entry whose command is a `scripts/taiga-mcp` launcher, with its mode
-  and scope. Only the server entries are read, and never their `env` values. An entry fails when
-  its command isn't executable, its mode isn't `workflow` or `full`, or its `env` sets any
+  and scope. Only the server entries are read, and never their `env` values; any other argument
+  is shown as `<N arguments not shown>`. An entry fails when its command isn't executable, its
+  arguments aren't `workflow` or `full` and an optional vault scope, or its `env` sets any
   `TAIGA_*` or `PANGOLIN_*` name (only the names are printed; keep credentials in the vault).
   It also fails when `codex` is installed with no `taiga-py` entry (`next: dv taiga-mcp
   install`). A launcher from another clone, or a `taiga-py` at both Claude user and project
