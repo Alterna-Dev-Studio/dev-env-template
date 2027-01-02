@@ -1,0 +1,1266 @@
+#!/usr/bin/env python3
+"""Report on the developer environment and the Taiga connection, changing nothing.
+
+Run as `dv doctor` or `scripts/doctor`. One row per check, in this order:
+
+  tools         git, uv, sops, age-keygen and direnv (codex and claude are optional)
+  launcher      scripts/taiga-mcp in this checkout
+  checkout      the pytaiga-mcp checkout the launcher uses (PYTAIGA_MCP_HOME)
+  taiga-mcp     that checkout's revision against its upstream, as `dv update --check` reports it
+  capabilities  what the checkout supports (workflow, full, Pangolin sessions, share links, cookie jars)
+  template      this copy's template revision, as `dv update --check` reports it
+  clients       Claude Code (.mcp.json, ~/.claude.json) and Codex (~/.codex/config.toml) entries
+                that run a scripts/taiga-mcp launcher, with their mode and scope
+  credentials   the source the launcher would use (the environment or a vault scope), which
+                Taiga settings it holds (names only), the Pangolin credential kind and the
+                vault scopes that exist
+  connection    the path this network uses to reach Taiga: direct, or verified through Pangolin
+  proxy         the public Pangolin path, tested from any network (on the LAN too) by pinning
+                the Taiga host name to its public address; ok only when it was really exercised
+  login         the signed-in Taiga account, through the connection's path
+  project       with --project: the project by slug, ID or Taiga URL (wrong instance, not
+                found or no access, refused login, unreachable)
+  mcp           each registered launcher, started the way its client starts it: the MCP
+                server's own sign-in and, with --project, its project lookup, over stdio
+  mcp via proxy the same through the public Pangolin path, when the proxy row pinned it
+
+Each failed check prints `next:` lines with the command that fixes it. Doctor never
+changes configuration, the vault, client registrations, the checkout or any stored
+credential, and never prints a secret.
+"""
+import argparse
+import contextlib
+import http.client
+import http.cookiejar
+import ipaddress
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import runpy
+import shlex
+import signal
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+try:
+    import tomllib
+except ImportError:  # Python 3.10 and older: the Codex config is reported as unread.
+    tomllib = None
+TOMLDecodeError = tomllib.TOMLDecodeError if tomllib else json.JSONDecodeError
+
+ROOT = Path(__file__).resolve().parent.parent
+envtool = runpy.run_path(str(ROOT / "scripts/envtool"))
+setup = runpy.run_path(str(ROOT / "scripts/setup"))
+check = runpy.run_path(str(ROOT / "scripts/update-check"))
+resolve = runpy.run_path(str(ROOT / "scripts/pin-resolve/sitecustomize.py"))
+
+DEFAULT_TIMEOUT = 10
+REQUIRED_TOOLS = ("git", "uv", "sops", "age-keygen", "direnv")
+OPTIONAL_TOOLS = ("codex", "claude")
+TOOL_HINTS = {
+    "git": "install git: sudo apt install git (https://git-scm.com/downloads)",
+    "uv": "install uv: https://docs.astral.sh/uv/getting-started/installation/",
+    **setup["TOOLS"],
+}
+# (capability, file under the checkout, text the file must contain or None)
+CAPABILITIES = (
+    ("workflow", "src/server_workflow.py", None),
+    ("full", "src/server_full.py", None),
+    ("pangolin-session", "src/config.py", "PANGOLIN_SESSION_TOKEN"),
+    ("pangolin-share-link", "src/config.py", "PANGOLIN_RESOURCE_TOKEN"),
+    ("cookie-jar", "src/pangolin_cookies.py", None),
+)
+TAIGA_NAMES = ("TAIGA_API_URL", "TAIGA_USERNAME", "TAIGA_PASSWORD")
+# The Pangolin settings scripts/taiga-mcp passes to the server, in its order.
+PANGOLIN_NAMES = ("PANGOLIN_RESOURCE_TOKEN", "PANGOLIN_ACCESS_TOKEN_ID", "PANGOLIN_ACCESS_TOKEN",
+                  "PANGOLIN_SESSION_REQUEST_PARAM", "PANGOLIN_DASHBOARD_URL", "PANGOLIN_SESSION_TOKEN",
+                  "PANGOLIN_SESSION_COOKIE")
+NOT_SECRET = ("PANGOLIN_DASHBOARD_URL", "PANGOLIN_SESSION_REQUEST_PARAM")
+# What each Pangolin kind needs from the checkout.
+KIND_NEEDS = {"session": ("pangolin-session", "cookie-jar"),
+              "share-link": ("pangolin-share-link", "cookie-jar")}
+BROWSER = {"Accept": "text/html,application/xhtml+xml", "User-Agent": "Mozilla/5.0"}
+REDIRECTS = (301, 302, 303, 307, 308)
+RESOLVERS = ("https://cloudflare-dns.com/dns-query", "https://dns.google/resolve")
+# OSError covers timeouts, refused connections and TLS errors.
+NET_ERRORS = (urllib.error.URLError, OSError, http.client.HTTPException)
+# Children must not write bytecode caches into the checkout: doctor changes nothing.
+CHILD_ENV = {"PYTHONDONTWRITEBYTECODE": "1"}
+# Proxy settings a pinned request or child must not use (compared in lower case).
+PROXY_NAMES = ("http_proxy", "https_proxy", "all_proxy")
+MCP_TOOLS = {"full": ("get_default_session", "get_project", "get_project_by_slug"),
+             "workflow": ("get_default_session", "get_project_overview")}
+# Exceptions update-check's own main catches; doctor reports them as an unknown row.
+ERRORS = (RuntimeError, OSError, ValueError)
+INDENT = " " * 14
+
+
+class Row:
+    """One check: level is ok, fail or unknown; label defaults to the level."""
+
+    def __init__(self, name, level, summary, notes=(), next=(), label=None):
+        self.name, self.level, self.summary = name, level, summary
+        self.notes, self.next, self.label = list(notes), list(next), label or level
+
+    def lines(self):
+        summary = self.summary.splitlines() or [""]
+        text = [f"{self.name:<13} {self.label:<11} {summary[0]}".rstrip()]
+        text += [" " * 26 + line for line in summary[1:]]
+        text += [f"{INDENT}note: {note}" for note in self.notes]
+        text += [f"{INDENT}next: {command}" for command in self.next]
+        return text
+
+
+class Report:
+    """Prints rows, replacing every value in the scrub set with *** on the way out."""
+
+    def __init__(self, stream=sys.stdout):
+        self.stream, self.rows, self.secrets = stream, [], set()
+
+    def scrub(self, *values):
+        # Very short values would mask ordinary words; they are never printed anyway.
+        self.secrets.update(value for value in values if isinstance(value, str) and len(value) >= 4)
+
+    def clean(self, text):
+        for secret in sorted(self.secrets, key=len, reverse=True):
+            text = text.replace(secret, "***")
+        return text
+
+    def add(self, row):
+        self.rows.append(row)
+        for line in row.lines():
+            print(self.clean(line), file=self.stream, flush=True)
+        return row
+
+    def exit_code(self):
+        levels = {row.level for row in self.rows}
+        return 1 if "fail" in levels else 3 if "unknown" in levels else 0
+
+
+def failure(error):
+    """An exception as `<Class>: <message>`, with URL credentials removed and no traceback."""
+    return f"{type(error).__name__}: {check['redact'](str(error))}"
+
+
+def level_of(status):
+    if status in check["NEEDS_ACTION"]:
+        return "fail"
+    if status in ("current", "ahead"):
+        return "ok"
+    return "unknown"
+
+
+def check_tools():
+    found = {name: envtool["locate"](name) for name in REQUIRED_TOOLS + OPTIONAL_TOOLS}
+    missing = [name for name in REQUIRED_TOOLS if not found[name]]
+    optional = [name if found[name] else f"{name} absent" for name in OPTIONAL_TOOLS]
+    present = ", ".join(name for name in REQUIRED_TOOLS if found[name]) or "none"
+    if missing:
+        return Row("tools", "fail", f"missing {', '.join(missing)} (found {present}); {', '.join(optional)}",
+                   next=[f"{name}: {TOOL_HINTS[name]}" for name in missing])
+    return Row("tools", "ok", f"{present}; {', '.join(optional)}")
+
+
+def sh(*tokens):
+    """A copy-paste shell command with every dynamic token quoted."""
+    return " ".join(shlex.quote(str(token)) for token in tokens)
+
+
+def check_launcher():
+    launcher = ROOT / "scripts/taiga-mcp"
+    if launcher.is_file() and os.access(launcher, os.X_OK):
+        return Row("launcher", "ok", str(launcher))
+    return Row("launcher", "fail", f"{launcher} is missing or not executable",
+               next=[f"{sh('git', '-C', ROOT)} checkout -- scripts/taiga-mcp && {sh('chmod', '+x', launcher)}"])
+
+
+def run_update_check(name, function, *args, **kwargs):
+    """(result dict, None) or (None, unknown Row) when the check raised."""
+    try:
+        return function(*args, **kwargs), None
+    except ERRORS as error:
+        return None, Row(name, "unknown", failure(error))
+
+
+def check_checkout(result):
+    if result["status"] in ("missing", "unusable"):
+        return Row("checkout", "fail", result["path"], result["notes"], result["next"])
+    return Row("checkout", "ok", f"{result['path']} (.venv present)")
+
+
+def check_revision(result):
+    if result["status"] in ("missing", "unusable"):
+        return Row("taiga-mcp", "fail", "", ["see the checkout row"], label=result["status"])
+    describe = check["describe"]
+    summary = (f"local {describe(result['local'], result.get('local_version'))}  "
+               f"remote {describe(result['remote'], result.get('remote_version'))}  "
+               f"{result['upstream']}  {result['path']}")
+    return Row("taiga-mcp", level_of(result["status"]), summary, result["notes"], result["next"],
+               label=result["status"])
+
+
+def capabilities(home):
+    """The capability names the checkout's files show, probed without starting anything."""
+    found = []
+    for name, relative, needle in CAPABILITIES:
+        path = home / relative
+        try:
+            if path.is_file() and (needle is None or needle in path.read_text(errors="replace")):
+                found.append(name)
+        except OSError:
+            pass
+    return found
+
+
+def check_capabilities(result, kind=None):
+    home = Path(result["path"])
+    if not home.is_absolute() or not home.is_dir():
+        return Row("capabilities", "unknown", f"not run: no checkout at {home}")
+    found = capabilities(home)
+    summary = ", ".join(found) or "none"
+    if lacking := [name for name in KIND_NEEDS.get(kind, ()) if name not in found]:
+        # The stale-MCP case: the credentials need something this checkout predates.
+        return Row("capabilities", "fail", summary,
+                   [f"the Pangolin {kind} credentials need {', '.join(lacking)}, which this checkout lacks"],
+                   result["next"] or [f"{sh('git', '-C', home)} pull --ff-only && dv taiga-mcp install"])
+    return Row("capabilities", "ok", summary)
+
+
+def check_template(timeout):
+    result, error = run_update_check("template", check["check_template"], ROOT, timeout=timeout)
+    if error:
+        return error
+    short = check["short"]
+    return Row("template", level_of(result["status"]),
+               f"local {short(result['local'])}  remote {short(result['remote'])}  {result['upstream']}",
+               result["notes"], result["next"], label=result["status"])
+
+
+def config_error(path, error):
+    """Where a config file failed to parse: the path, line and column, never its content."""
+    line = getattr(error, "lineno", None)
+    column = getattr(error, "colno", None)
+    if line is None:
+        found = re.search(r"line (\d+), column (\d+)", str(error))
+        line, column = found.groups() if found else ("?", "?")
+    return f"{path} could not be parsed (line {line}, column {column})"
+
+
+def client_sources():
+    """(client, scope, path, servers loader) for each config file, in the order clients are reported."""
+    claude = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home()) / ".claude.json"
+    codex = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "config.toml"
+
+    def mcp_json(text):
+        return [("project", json.loads(text).get("mcpServers"))]
+
+    def claude_json(text):
+        # Only the server tables: the rest of this file can hold account data.
+        data = json.loads(text)
+        project = (data.get("projects") or {}).get(str(ROOT)) or {}
+        return [("user", data.get("mcpServers")), ("local", project.get("mcpServers"))]
+
+    def codex_toml(text):
+        return [("user", tomllib.loads(text).get("mcp_servers"))]
+
+    return [("claude", ROOT / ".mcp.json", mcp_json), ("claude", claude, claude_json),
+            ("codex", codex, codex_toml)]
+
+
+def read_clients():
+    """The registered scripts/taiga-mcp entries, as (client, scope, name, command, args, env),
+    plus the problems reading them: (entries, unreadable paths, every Codex server name, or None
+    when the Codex config could not be read)."""
+    entries, unreadable, codex_names = [], [], set()
+    for client, path, load in client_sources():
+        if not path.is_file():
+            continue
+        if path.suffix == ".toml" and tomllib is None:
+            unreadable.append(f"{path} needs Python 3.11 or newer to read (no tomllib)")
+            codex_names = None
+            continue
+        try:
+            tables = load(path.read_text())
+        except (OSError, UnicodeDecodeError) as error:
+            unreadable.append(f"{path} could not be read ({type(error).__name__})")
+            codex_names = None if client == "codex" else codex_names
+            continue
+        except (json.JSONDecodeError, TOMLDecodeError) as error:
+            unreadable.append(config_error(path, error))
+            codex_names = None if client == "codex" else codex_names
+            continue
+        except AttributeError:
+            unreadable.append(f"{path} does not hold an object")
+            codex_names = None if client == "codex" else codex_names
+            continue
+        for scope, servers in tables:
+            if not isinstance(servers, dict):
+                continue
+            for name, entry in servers.items():
+                if client == "codex":
+                    codex_names.add(name)
+                if not isinstance(entry, dict) or not isinstance(entry.get("command"), str):
+                    continue
+                command = entry["command"]
+                if not command.endswith("scripts/taiga-mcp"):
+                    continue
+                if path.name == ".mcp.json" and not Path(command).is_absolute():
+                    command = str(ROOT / command)
+                args = [str(arg) for arg in entry.get("args") or []]
+                env = {str(k): str(v) for k, v in (entry.get("env") or {}).items()} \
+                    if isinstance(entry.get("env"), dict) else {}
+                entries.append((client, scope, name, command, args, env))
+    return entries, unreadable, codex_names
+
+
+def valid_args(args):
+    """The launcher's own usage: workflow|full, then optionally one vault scope."""
+    return 1 <= len(args) <= 2 and args[0] in check["LAUNCHER_MODES"] \
+        and (len(args) == 1 or bool(envtool["SCOPE"].fullmatch(args[1])))
+
+
+def shown_args(args):
+    """The arguments as doctor may print them: a mode and a scope, anything else redacted,
+    since a malformed registration could hold a password or token."""
+    if valid_args(args):
+        return list(args)
+    mode = [args[0]] if args and args[0] in check["LAUNCHER_MODES"] else []
+    scope = [args[1]] if mode and len(args) > 1 and envtool["SCOPE"].fullmatch(args[1]) else []
+    hidden = len(args) - len(mode) - len(scope)
+    return mode + scope + ([f"<{hidden} argument{'s' if hidden != 1 else ''} not shown>"] if hidden else [])
+
+
+def entry_label(entry):
+    client, scope, name = entry[:3]
+    return f"{client} {scope} {name}"
+
+
+def entry_fix(entry):
+    client, scope, name, command, args, _ = entry
+    if client == "codex":
+        return "dv taiga-mcp install"
+    if scope == "project":
+        return f"{sh('git', '-C', ROOT)} checkout -- .mcp.json scripts/taiga-mcp"
+    mode = args[0] if args and args[0] in check["LAUNCHER_MODES"] else "workflow"
+    vault = args[1:2] if len(args) > 1 and envtool["SCOPE"].fullmatch(args[1]) else []
+    return (f"{sh('claude', 'mcp', 'remove', '-s', scope, name)} &&"
+            f" {sh('claude', 'mcp', 'add', '-s', scope, name, '--', ROOT / 'scripts/taiga-mcp', mode, *vault)}")
+
+
+def check_clients(entries, unreadable, codex_names):
+    lines, notes, next_lines = [], [], []
+    failed = False
+    for entry in entries:
+        client, scope, name, command, args, env = entry
+        label = entry_label(entry)
+        lines.append(f"{label}: {' '.join([command, *shown_args(args)])}")
+        if not (Path(command).is_file() and os.access(command, os.X_OK)):
+            failed = True
+            notes.append(f"{label}: {command} is not an executable file")
+            next_lines.append(entry_fix(entry))
+        if not valid_args(args):
+            failed = True
+            notes.append(f"{label}: the arguments must be workflow or full, then optionally"
+                         f" {envtool['SCOPE_HELP']}")
+            next_lines.append(entry_fix(entry))
+        if credentials := sorted(key for key in env if key.startswith(("TAIGA_", "PANGOLIN_"))):
+            failed = True
+            notes.append(f"{label}: its env sets {', '.join(credentials)}")
+            next_lines.append(f"remove {', '.join(credentials)} from the {label} env;"
+                              " the launcher reads credentials from the vault")
+        if Path(command).resolve().parent.parent != ROOT:
+            notes.append(f"{label}: launcher from another clone ({Path(command).parent.parent})")
+    user = {entry[2] for entry in entries if entry[:2] == ("claude", "user")}
+    project = {entry[2] for entry in entries if entry[:2] == ("claude", "project")}
+    if "taiga-py" in user & project:
+        notes.append("Claude reports taiga-py at both user and project scope;"
+                     " the project entry wins in this repository")
+    if project and not user:
+        notes.append("no Claude user entry; this repository's .mcp.json covers Claude here")
+    codex_launchers = {entry[2] for entry in entries if entry[0] == "codex"}
+    if codex_names is not None and "taiga-py" in codex_names - codex_launchers:
+        failed = True
+        notes.append("codex taiga-py does not run a scripts/taiga-mcp launcher")
+        next_lines.append("dv taiga-mcp install")
+    elif codex_names is not None and envtool["locate"]("codex") and "taiga-py" not in codex_names:
+        failed = True
+        notes.append("codex is installed but has no taiga-py entry")
+        next_lines.append("dv taiga-mcp install")
+    notes += unreadable
+    level = "fail" if failed else "unknown" if unreadable else "ok"
+    summary = "\n".join(lines) or "no client runs a scripts/taiga-mcp launcher"
+    return Row("clients", level, summary, notes, list(dict.fromkeys(next_lines)))
+
+
+def valid_url(url):
+    """True for an http(s) URL with a host and, if it has one, a numeric port."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        parts.port
+    except ValueError:
+        return False
+    return parts.scheme.lower() in ("http", "https") and bool(parts.hostname)
+
+
+def origin(url):
+    """scheme://host[:port] of a URL, without userinfo, path or query."""
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    return f"{parts.scheme}://{host}{f':{parts.port}' if parts.port else ''}"
+
+
+def pangolin_kind(values):
+    """The Pangolin credential pytaiga-mcp would use, in its precedence."""
+    if values.get("PANGOLIN_SESSION_TOKEN"):
+        return "session"
+    if values.get("PANGOLIN_RESOURCE_TOKEN"):
+        return "share-link"
+    if values.get("PANGOLIN_ACCESS_TOKEN") or values.get("PANGOLIN_ACCESS_TOKEN_ID"):
+        return "header tokens"
+    return "none"
+
+
+def select_credentials(scope, report):
+    """The settings scripts/taiga-mcp would use, chosen by its rule; values stay in memory.
+
+    Returns a dict with source, scope (the vault scope, or None for the environment),
+    values, kind and error. Every secret value goes into the report's scrub set.
+    """
+    if scope is None and all(os.environ.get(name) for name in TAIGA_NAMES):
+        values = {name: os.environ[name] for name in TAIGA_NAMES}
+        values.update({name: os.environ.get(name, "") for name in PANGOLIN_NAMES})
+        chosen = {"source": "environment", "scope": None, "values": values, "error": None}
+    else:
+        used = scope or "profile"
+        chosen = {"source": f"vault scope {used}", "scope": used, "values": {}, "error": None}
+        try:
+            envtool["path_for"](used)
+            chosen["values"] = envtool["decrypt"](used)
+        except ERRORS as error:
+            chosen["error"] = str(error)
+    values = chosen["values"]
+    scrub_values(report, values)
+    chosen["kind"] = pangolin_kind(values)
+    chosen["complete"] = chosen["error"] is None and all(values.get(name) for name in TAIGA_NAMES) \
+        and valid_url(values["TAIGA_API_URL"])
+    return chosen
+
+
+def vault_scopes():
+    """Scopes that have a vault file, from file names only (nothing is decrypted)."""
+    found = ["profile"] if envtool["path_for"]("profile").is_file() else []
+    project = ROOT / "secrets/project"
+    if project.is_dir():
+        found += sorted(f"project/{path.name.removesuffix('.enc.json')}"
+                        for path in project.glob("*.enc.json"))
+    return found
+
+
+ENVIRONMENT_FIX = ", or unset TAIGA_API_URL, TAIGA_USERNAME and TAIGA_PASSWORD to use the vault"
+
+
+def pangolin_fix(chosen, dashboard=None):
+    """The command that renews the Pangolin credential where the launcher reads it: the vault
+    scope, or the environment when that is the source (a vault login would go unused)."""
+    if chosen["scope"] is None:
+        what = f"set PANGOLIN_DASHBOARD_URL to {dashboard}" if dashboard else "set or renew the PANGOLIN_* settings"
+        return f"{what} in the environment{ENVIRONMENT_FIX}"
+    return sh("dv", "taiga-login", chosen["scope"], *(["--dashboard-url", dashboard] if dashboard else []))
+
+
+def check_credentials(chosen, entries):
+    scope = chosen["scope"] or "profile"
+    values = chosen["values"]
+    if chosen["error"]:
+        return Row("credentials", "fail", f"{chosen['source']}: {chosen['error']}")
+    missing = [name for name in TAIGA_NAMES if not values.get(name)]
+    if missing:
+        names = ", ".join(f"{name} {'missing' if name in missing else 'set'}" for name in TAIGA_NAMES)
+    else:
+        names = f"{', '.join(TAIGA_NAMES)} set"
+    kind = chosen["kind"]
+    summary = f"{chosen['source']} ({names}); Pangolin: {kind}"
+    notes, next_lines = [], [f"dv set {scope} {name}" for name in missing]
+    url = values.get("TAIGA_API_URL")
+    if url and valid_url(url):
+        notes.append(f"Taiga at {origin(url)}")
+    elif url:
+        missing.append("TAIGA_API_URL")
+        notes.append("TAIGA_API_URL is not an http(s) URL with a host and a valid port")
+        next_lines.append("correct TAIGA_API_URL in the environment, or unset it to use the vault"
+                          if chosen["scope"] is None else f"dv set {scope} TAIGA_API_URL")
+    if kind == "session" and not values.get("PANGOLIN_DASHBOARD_URL"):
+        missing.append("PANGOLIN_DASHBOARD_URL")
+        notes.append("PANGOLIN_SESSION_TOKEN needs PANGOLIN_DASHBOARD_URL")
+        next_lines.append(pangolin_fix(chosen))
+    elif kind == "session" and not valid_url(values["PANGOLIN_DASHBOARD_URL"]):
+        missing.append("PANGOLIN_DASHBOARD_URL")
+        notes.append("PANGOLIN_DASHBOARD_URL is not an http(s) URL with a host and a valid port")
+        next_lines.append(pangolin_fix(chosen))
+    if kind == "header tokens":
+        for name in ("PANGOLIN_ACCESS_TOKEN_ID", "PANGOLIN_ACCESS_TOKEN"):
+            if not values.get(name):
+                missing.append(name)
+                notes.append("Pangolin header tokens need both PANGOLIN_ACCESS_TOKEN_ID and PANGOLIN_ACCESS_TOKEN")
+                next_lines.append(f"dv set {scope} {name}")
+        notes.append("REST scripts that use taiga-session refuse header tokens;"
+                     " dv taiga-login stores a session they can use")
+    # Each launcher reads the vault of its own clone; only this clone's are listed here.
+    users = {}
+    for entry in entries:
+        args, clone = entry[4], Path(entry[3]).resolve().parent.parent
+        if not valid_args(args):
+            continue  # the clients row fails it; its arguments are not shown
+        named = args[1] if len(args) > 1 else None
+        if clone == ROOT:
+            users.setdefault(named, []).append(entry_label(entry))
+        elif named and envtool["SCOPE"].fullmatch(named) \
+                and not (clone / "secrets" / f"{named}.enc.json").is_file():
+            notes.append(f"{entry_label(entry)} uses {named}, which has no vault file in {clone}")
+    scopes = vault_scopes()
+    listed = []
+    for name in scopes:
+        who = users.get(name, []) + (users.get(None, []) if name == "profile" else [])
+        listed.append(f"{name} ({', '.join(who)})" if who else name)
+    notes.append(f"vault scopes: {', '.join(listed) or 'none'}")
+    for name, who in users.items():
+        if name is not None and name not in scopes:
+            notes.append(f"{', '.join(who)} use{'s' if len(who) == 1 else ''} {name}, which has no vault file")
+    return Row("credentials", "fail" if missing else "ok", summary, notes, next_lines)
+
+
+# ---- The Taiga connection: direct, through Pangolin, and the public proxy path ----
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Report a redirect instead of following it, so no header or cookie leaves the origin."""
+
+    def redirect_request(self, *args):
+        return None
+
+
+class Reply:
+    def __init__(self, status, headers, body):
+        self.status, self.headers, self.body = status, headers, body
+
+    def json(self):
+        try:
+            return json.loads(self.body)
+        except ValueError:
+            return None
+
+
+def fetch(url, timeout, method="GET", payload=None, headers=None, cookies=None, pin=None):
+    """One HTTP request with redirects off, inside the resolver pin when one is given."""
+    handlers = [NoRedirect] + ([urllib.request.HTTPCookieProcessor(cookies)] if cookies is not None else [])
+    if pin:
+        # An ambient HTTP(S)_PROXY would resolve the host itself and bypass the pin.
+        handlers.append(urllib.request.ProxyHandler({}))
+    data = json.dumps(payload).encode() if payload is not None else None
+    request = urllib.request.Request(url, data=data, method=method, headers=headers or {})
+    with resolve["pinned"](pin) if pin else contextlib.nullcontext():
+        try:
+            with urllib.request.build_opener(*handlers).open(request, timeout=timeout) as response:
+                return Reply(response.status, response.headers, response.read())
+        except urllib.error.HTTPError as error:
+            with error:
+                return Reply(error.code, error.headers, error.read())
+
+
+def cause(error):
+    """The underlying exception of a network error (URLError wraps the socket or TLS error)."""
+    reason = getattr(error, "reason", None)
+    return reason if isinstance(error, urllib.error.URLError) and isinstance(reason, BaseException) else error
+
+
+def portal_of(reply):
+    """The Pangolin dashboard origin when `reply` redirects to its resource login, else None."""
+    if reply.status in REDIRECTS:
+        target = urllib.parse.urlsplit(reply.headers.get("Location", ""))
+        if target.path.startswith("/auth/resource/"):
+            try:
+                return origin(target.geturl()) if target.hostname else None
+            except ValueError:  # a port that is not a number
+                return None
+    return None
+
+
+def outcome(level, summary, next=(), stage=None, **extra):
+    """A step's result: level, summary, next lines, and where it stopped (pangolin, taiga, network)."""
+    return {"level": level, "summary": summary, "next": list(next), "stage": stage, **extra}
+
+
+class Taiga:
+    """Requests to the Taiga origin only, with a cookie jar or the Pangolin header tokens."""
+
+    def __init__(self, base, timeout, pin=None, jar=None, headers=None):
+        self.base, self.timeout, self.pin, self.headers = base, timeout, pin, headers or {}
+        self.cookies = http.cookiejar.MozillaCookieJar()
+        if jar:
+            self.cookies.load(str(jar), ignore_discard=True, ignore_expires=True)
+
+    def probe(self):
+        # A fresh probe with browser headers and no credential, as pytaiga-mcp probes.
+        return fetch(f"{self.base}/", self.timeout, headers=BROWSER, pin=self.pin)
+
+    def api(self, path, method="GET", payload=None, token=None):
+        headers = {"Accept": "application/json", **self.headers}
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        return fetch(f"{self.base}/api/v1{path}", self.timeout, method, payload, headers, self.cookies, self.pin)
+
+
+class Network:
+    """The connection, proxy, login and project checks, sharing what each learned."""
+
+    def __init__(self, args, report, chosen, tmp):
+        self.args, self.report, self.chosen, self.tmp = args, report, chosen, Path(tmp)
+        self.values, self.kind, self.source = chosen["values"], chosen["kind"], chosen["source"]
+        self.scope = chosen["scope"] or "profile"
+        self.base = self.values["TAIGA_API_URL"].rstrip("/")
+        self.origin = origin(self.base)
+        parts = urllib.parse.urlsplit(self.base)
+        self.host = (parts.hostname or "").lower()
+        self.port = parts.port or (443 if parts.scheme == "https" else 80)
+        self.login_fix = pangolin_fix(chosen)
+        self.via = None          # "direct" or "pangolin" once the connection answered
+        self.client = None       # the Taiga client the login and project checks use
+        self.signed_in = None    # the login outcome through the connection's path
+        self.proxy_state = None  # ("same"|"direct"|"pinned"|"unknown"|"fail", pin or reason)
+        self.jars = 0
+        self.others = None
+
+    def pin_env(self, pin, env):
+        """`env` for a child that must take the pinned path: the pin module ahead of its own
+        PYTHONPATH, and no ambient proxy that would resolve the host instead of the pin."""
+        env = {key: value for key, value in env.items() if key.lower() not in PROXY_NAMES}
+        old = env.get("PYTHONPATH")
+        path = str(ROOT / "scripts/pin-resolve") + (os.pathsep + old if old else "")
+        return {**env, "PYTHONPATH": path, "DV_PIN_HOSTS": resolve["format_pins"](pin)}
+
+    def show(self, address):
+        host, port = address
+        host = f"[{host}]" if ":" in host else host
+        return host if port == self.port else f"{host}:{port}"
+
+    def url_fix(self):
+        if self.chosen["scope"] is None:
+            return "correct TAIGA_API_URL in the environment, or unset it to use the vault"
+        return f"dv set {self.scope} TAIGA_API_URL"
+
+    def password_fix(self):
+        if self.chosen["scope"] is None:
+            return "correct TAIGA_USERNAME or TAIGA_PASSWORD in the environment, or unset them to use the vault"
+        return f"dv set {self.scope} TAIGA_PASSWORD"
+
+    # -- login: POST /api/v1/auth, then /users/me --
+
+    def sign_in(self, client):
+        credentials = {"type": "normal", "username": self.values["TAIGA_USERNAME"],
+                       "password": self.values["TAIGA_PASSWORD"]}
+        try:
+            reply = client.api("/auth", "POST", credentials)
+        except NET_ERRORS as error:
+            return outcome("fail", f"unreachable ({type(cause(error)).__name__})", stage="network")
+        body = reply.json()
+        if reply.status == 200 and isinstance(body, dict) and body.get("auth_token"):
+            token = str(body["auth_token"])
+            self.report.scrub(token)
+            try:
+                me = client.api("/users/me", token=token)
+            except NET_ERRORS as error:
+                return outcome("fail", f"signed in, then unreachable ({type(cause(error)).__name__})",
+                               stage="network")
+            user = me.json()
+            if me.status != 200 or not isinstance(user, dict):
+                return outcome("fail", f"signed in, but /api/v1/users/me answered HTTP {me.status}",
+                               stage="taiga")
+            return outcome("ok", f"signed in as {user.get('username')} (user {user.get('id')})",
+                           token=token, username=user.get("username"))
+        if (reply.status == 401 and not reply.body.strip()) or portal_of(reply):
+            return outcome("fail", "Pangolin refused the request (session expired or no access)",
+                           [self.login_fix], stage="pangolin")
+        if reply.status in (400, 401) and isinstance(body, dict):
+            return outcome("fail", f"Taiga rejected the username or password from {self.source}",
+                           [self.password_fix()], stage="taiga")
+        if reply.status >= 500:
+            return outcome("fail", f"Taiga answered HTTP {reply.status} (a service error)", stage="taiga")
+        if reply.status == 404 or body is None:
+            return outcome("fail", "TAIGA_API_URL does not look like a Taiga API (wrong instance or URL)",
+                           [self.url_fix()], stage="taiga")
+        return outcome("fail", f"unexpected HTTP {reply.status} from /api/v1/auth", stage="taiga")
+
+    # -- the Pangolin pass: get through Pangolin the way the MCP server does, then sign in --
+
+    def handshake(self, pin):
+        """Run taiga-session (pytaiga-mcp's own handshake); (jar, None) or (None, outcome)."""
+        self.jars += 1
+        jar = self.tmp / f"cookies-{self.jars}"
+        env = {**os.environ, **CHILD_ENV,
+               **{name: self.values.get(name, "") for name in TAIGA_NAMES + PANGOLIN_NAMES}}
+        if pin:
+            env = self.pin_env(pin, env)
+        command = [str(ROOT / "scripts/taiga-session"), "--cookie-jar", str(jar)]
+        try:
+            process = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.PIPE, text=True, start_new_session=True)
+        except OSError as error:
+            return None, outcome("unknown", failure(error), stage="pangolin")
+        try:
+            _, stderr = process.communicate(timeout=self.args.timeout)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            process.communicate()
+            return None, outcome("unknown", f"the Pangolin handshake timed out after {self.args.timeout:g} s",
+                                 stage="pangolin")
+        if process.returncode:
+            # A crash prints a traceback; its last line names the error.
+            crashed = (stderr or "").startswith("Traceback")
+            line = (first_line("\n".join(reversed(stderr.splitlines()))) if crashed else first_line(stderr)) \
+                or f"taiga-session exited with status {process.returncode}"
+            fix = [self.login_fix] if "expired" in line or "taiga-login" in line else []
+            return None, outcome("fail", line, fix, stage="pangolin")
+        return jar, None
+
+    def pangolin_pass(self, portal, pin=None):
+        """(client or None, outcome) for getting through Pangolin at `portal` and signing in."""
+        if self.kind == "none":
+            return None, outcome("fail", f"Taiga is behind Pangolin ({portal}) and there is no Pangolin"
+                                         f" credential in the {self.source}", [self.login_fix], stage="pangolin")
+        if self.kind == "session":
+            dashboard = self.values.get("PANGOLIN_DASHBOARD_URL") or ""
+            if not valid_url(dashboard):
+                return None, outcome("fail", "PANGOLIN_DASHBOARD_URL is not an http(s) URL with a host"
+                                             " and a valid port",
+                                     [pangolin_fix(self.chosen, portal)], stage="pangolin")
+            dashboard = origin(dashboard)
+            if dashboard != portal:
+                return None, outcome("fail", f"wrong dashboard: Pangolin redirects to {portal},"
+                                             f" PANGOLIN_DASHBOARD_URL is {dashboard}",
+                                     [pangolin_fix(self.chosen, portal)], stage="pangolin")
+        if self.kind == "header tokens":
+            client = Taiga(self.base, self.args.timeout, pin, headers={
+                "P-Access-Token-Id": self.values.get("PANGOLIN_ACCESS_TOKEN_ID", ""),
+                "P-Access-Token": self.values.get("PANGOLIN_ACCESS_TOKEN", "")})
+        else:
+            jar, failed = self.handshake(pin)
+            if failed:
+                return None, failed
+            try:
+                client = Taiga(self.base, self.args.timeout, pin, jar=jar)
+            except (OSError, http.cookiejar.LoadError) as error:
+                return None, outcome("fail", f"taiga-session wrote no usable cookie jar ({type(error).__name__})",
+                                     stage="pangolin")
+            self.report.scrub(*(cookie.value for cookie in client.cookies))
+        return client, self.sign_in(client)
+
+    # -- the rows --
+
+    def check_connection(self):
+        client = Taiga(self.base, self.args.timeout)
+        try:
+            reply = client.probe()
+        except NET_ERRORS as error:
+            return Row("connection", "fail", f"{self.origin} unreachable ({type(cause(error)).__name__})",
+                       next=["check the network and TAIGA_API_URL, or allow more time with --timeout"])
+        if 200 <= reply.status < 300:
+            self.via, self.client = "direct", client
+            self.signed_in = self.sign_in(client)
+            return Row("connection", "ok", f"{self.origin} direct (this network reaches Taiga without Pangolin)")
+        portal = portal_of(reply)
+        if not portal:
+            return Row("connection", "fail", f"unexpected HTTP {reply.status} from {self.origin}/")
+        passed, result = self.pangolin_pass(portal)
+        if result["stage"] == "pangolin":
+            return Row("connection", result["level"], f"{self.origin} is behind Pangolin here: {result['summary']}",
+                       next=result["next"])
+        self.via, self.client, self.signed_in = "pangolin", passed, result
+        if result["level"] == "ok":
+            return Row("connection", "ok", "verified proxy access (this network uses Pangolin)",
+                       [f"through {portal}"])
+        return Row("connection", "ok", f"through Pangolin at {portal} (this network uses Pangolin)")
+
+    def check_login(self):
+        if self.signed_in is None:
+            return Row("login", "unknown", "not run: the connection failed")
+        return Row("login", self.signed_in["level"], self.signed_in["summary"], next=self.signed_in["next"])
+
+    def proxy_address(self):
+        text = self.args.proxy_address
+        if text.startswith("["):
+            return resolve["split"](text if "]:" in text else f"{text}:{self.port}")
+        if text.count(":") == 1:
+            return resolve["split"](text)
+        return text.lower(), self.port
+
+    def public_addresses(self):
+        """([(address, port)], how they were found, why none were)."""
+        if self.args.proxy_address:
+            return [self.proxy_address()], "--proxy-address", None
+        with contextlib.suppress(ValueError):
+            ipaddress.ip_address(self.host)
+            return [(self.host, self.port)], "the URL", None
+        if self.args.resolver == "none":
+            return [], None, "--resolver none"
+        why = "the resolver did not answer"
+        for resolver in [self.args.resolver] if self.args.resolver else RESOLVERS:
+            found = []
+            for record, code in (("A", 1), ("AAAA", 28)):
+                query = urllib.parse.urlencode({"name": self.host, "type": record})
+                try:
+                    reply = fetch(f"{resolver}?{query}", self.args.timeout,
+                                  headers={"Accept": "application/dns-json"})
+                except NET_ERRORS:
+                    continue
+                data = reply.json()
+                if reply.status != 200 or not isinstance(data, dict):
+                    continue
+                why = "public DNS has no address for it"
+                for answer in data.get("Answer") or []:
+                    with contextlib.suppress(ValueError, TypeError, AttributeError):
+                        if answer.get("type") == code:
+                            found.append((str(ipaddress.ip_address(answer.get("data"))), self.port))
+            if found:
+                return list(dict.fromkeys(found)), "public DNS", None
+        return [], None, why
+
+    def local_addresses(self):
+        try:
+            return {(info[4][0], info[4][1])
+                    for info in socket.getaddrinfo(self.host, self.port, type=socket.SOCK_STREAM)}
+        except OSError:
+            return set()
+
+    def answers_directly(self):
+        if self.kind == "none":
+            self.proxy_state = ("direct", None)
+            return Row("proxy", "ok", "not behind Pangolin (the public address answers directly)")
+        reason = ("the public address let this network through without Pangolin (a bypass rule?),"
+                  " so the Pangolin login could not be tested from here")
+        self.proxy_state = ("unknown", reason)
+        return Row("proxy", "unknown", reason, next=["run dv doctor from another network"])
+
+    def check_proxy(self):
+        if self.via == "pangolin":
+            self.proxy_state = ("same", None)
+            return Row("proxy", "ok", "same as connection")
+        addresses, found_by, why = self.public_addresses()
+        if not addresses:
+            reason = f"could not find Taiga's public address ({why})"
+            self.proxy_state = ("unknown", reason)
+            return Row("proxy", "unknown", reason,
+                       next=["dv doctor --proxy-address ADDR[:PORT], or --resolver URL"])
+        if set(addresses) & self.local_addresses():
+            return self.answers_directly()
+        unreachable = []
+        for address in addresses:
+            pin = {(self.host, self.port): address}
+            try:
+                reply = Taiga(self.base, self.args.timeout, pin).probe()
+            except NET_ERRORS as error:
+                if isinstance(cause(error), ssl.SSLCertVerificationError):
+                    reason = (f"the public address {self.show(address)} presents a certificate"
+                              f" that is not valid for {self.host}")
+                    self.proxy_state = ("fail", reason)
+                    return Row("proxy", "fail", reason)
+                unreachable.append(self.show(address))
+                continue
+            if 200 <= reply.status < 300:
+                return self.answers_directly()
+            portal = portal_of(reply)
+            if not portal:
+                reason = f"unexpected HTTP {reply.status} from the public address {self.show(address)}"
+                self.proxy_state = ("fail", reason)
+                return Row("proxy", "fail", reason)
+            via = f"via {self.show(address)} ({found_by}) through {portal}"
+            passed, result = self.pangolin_pass(portal, pin)
+            self.proxy_state = ("pinned", pin) if passed else (result["level"], result["summary"])
+            if result["level"] == "ok":
+                return Row("proxy", "ok", f"verified proxy access {via}")
+            return Row("proxy", result["level"], f"{via}: {result['summary']}", next=result["next"])
+        reason = f"could not reach the public address {', '.join(unreachable)} from this network"
+        self.proxy_state = ("unknown", reason)
+        return Row("proxy", "unknown", reason,
+                   next=["run dv doctor from another network, or pass --proxy-address ADDR[:PORT]"])
+
+    # -- project: by URL, ID or slug, through the connection's path --
+
+    def other_scopes(self):
+        """{scope: values} for this clone's other vault scopes; their secrets join the scrub set."""
+        if self.others is None:
+            self.others = {}
+            for scope in vault_scopes():
+                if scope == self.chosen["scope"]:
+                    continue
+                try:
+                    self.others[scope] = envtool["decrypt"](scope)
+                except ERRORS:
+                    self.others[scope] = {}
+                scrub_values(self.report, self.others[scope])
+        return self.others
+
+    def scopes_for(self, wanted_origin, slug=None):
+        return [scope for scope, values in self.other_scopes().items()
+                if (slug and scope == f"project/{slug}")
+                or (valid_url(values.get("TAIGA_API_URL") or "")
+                    and origin(values["TAIGA_API_URL"]) == wanted_origin)]
+
+    def check_project(self):
+        value = self.args.project
+        target = project_target(value)
+        if target is None:
+            return Row("project", "fail", f"{value} is not a Taiga project URL",
+                       next=["pass a project slug, ID, or https://HOST/project/SLUG URL"])
+        where, kind, ident = target
+        if where and where != self.origin:
+            tries = self.scopes_for(where)
+            return Row("project", "fail", f"wrong instance: the project is on {where}, {self.source} uses {self.origin}",
+                       next=[sh("dv", "doctor", "--scope", scope, "--project", ident) for scope in tries]
+                       or [f"add a vault scope for {where}: dv set project/NAME TAIGA_API_URL"])
+        if not (self.signed_in and self.signed_in["level"] == "ok"):
+            return Row("project", "unknown", "not run: not signed in (see the login row)")
+        path = f"/projects/{ident}" if kind == "id" else \
+            f"/projects/by_slug?{urllib.parse.urlencode({'slug': ident})}"
+        try:
+            reply = self.client.api(path, token=self.signed_in["token"])
+        except NET_ERRORS as error:
+            return Row("project", "fail", f"{ident}: unreachable ({type(cause(error)).__name__})")
+        data = reply.json()
+        username = self.signed_in["username"]
+        if reply.status == 200 and isinstance(data, dict):
+            return Row("project", "ok", f"{data.get('id')} {data.get('slug')} \"{data.get('name')}\"")
+        if reply.status == 404:
+            slug = ident if kind == "slug" else None
+            return Row("project", "fail", f"{ident}: not found, or account {username} cannot see it",
+                       next=[sh("dv", "doctor", "--scope", scope, "--project", ident)
+                             for scope in self.scopes_for(self.origin, slug)] + ["check the slug or ID"])
+        if reply.status in (401, 403):
+            return Row("project", "fail", f"{ident}: Taiga answered HTTP {reply.status}"
+                                          f" (account {username} was refused)", next=[self.login_fix])
+        return Row("project", "fail", f"{ident}: unexpected HTTP {reply.status}")
+
+
+def scrub_values(report, values):
+    """Add the password and every Pangolin secret in `values` to the scrub set."""
+    report.scrub(values.get("TAIGA_PASSWORD"),
+                 *(value for name, value in values.items()
+                   if name.startswith("PANGOLIN_") and name not in NOT_SECRET))
+
+
+def first_line(text):
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    return check["redact"](lines[0]) if lines else ""
+
+
+def project_target(value):
+    """(origin or None, "id"|"slug", identifier), or None for a URL that names no project."""
+    if re.match(r"^[a-z][a-z0-9+.-]*://", value, re.IGNORECASE):
+        if not valid_url(value):
+            return None
+        parts = urllib.parse.urlsplit(value)
+        found = re.match(r"^/project/([^/]+)", parts.path)
+        return (origin(value), "slug", found.group(1)) if found else None
+    return (None, "id", value) if value.isdigit() else (None, "slug", value)
+
+
+# ---- The MCP step: start each configured launcher and talk to it over stdio ----
+
+class McpError(Exception):
+    """The MCP server answered with an error."""
+
+
+class McpTimeout(McpError):
+    """The MCP server did not answer in time."""
+
+
+class McpExited(McpError):
+    """The MCP server (or its launcher) exited before answering."""
+
+
+class McpClient:
+    """Newline-delimited JSON-RPC over a child's stdin and stdout, as MCP stdio clients speak it."""
+
+    def __init__(self, command, env, timeout):
+        self.timeout, self.next_id = timeout, 0
+        self.stderr = tempfile.TemporaryFile()
+        self.lines = queue.Queue()
+        self.process = subprocess.Popen(command, env=env, cwd=ROOT, stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, stderr=self.stderr, start_new_session=True)
+        threading.Thread(target=self.read, daemon=True).start()
+
+    def read(self):
+        for line in self.process.stdout:
+            self.lines.put(line)
+        self.lines.put(None)
+
+    def send(self, message):
+        try:
+            self.process.stdin.write(json.dumps(message).encode() + b"\n")
+            self.process.stdin.flush()
+        except (BrokenPipeError, ValueError):
+            raise McpExited() from None
+
+    def notify(self, method, params=None):
+        self.send({"jsonrpc": "2.0", "method": method, **({"params": params} if params else {})})
+
+    def request(self, method, params=None):
+        self.next_id += 1
+        self.send({"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params or {}})
+        deadline = time.monotonic() + self.timeout
+        while True:
+            try:
+                line = self.lines.get(timeout=max(0, deadline - time.monotonic()))
+            except queue.Empty:
+                raise McpTimeout() from None
+            if line is None:
+                raise McpExited()
+            try:
+                message = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(message, dict) and message.get("id") == self.next_id:
+                if "error" in message:
+                    raise McpError(first_line(str((message["error"] or {}).get("message"))) or "error")
+                return message.get("result") or {}
+
+    def call(self, tool, arguments):
+        result = self.request("tools/call", {"name": tool, "arguments": arguments})
+        texts = [item.get("text", "") for item in result.get("content") or []
+                 if isinstance(item, dict) and item.get("type") == "text"]
+        if result.get("isError"):
+            raise McpError(first_line("\n".join(texts)) or f"{tool} failed")
+        data = result.get("structuredContent")
+        if data is None and texts:
+            try:
+                data = json.loads(texts[0])
+            except ValueError:
+                data = texts[0]
+        if isinstance(data, dict) and set(data) == {"result"}:
+            data = data["result"]
+        return data
+
+    def last_error(self):
+        self.stderr.seek(0)
+        return first_line("\n".join(reversed(self.stderr.read().decode(errors="replace").splitlines())))
+
+    def stop(self):
+        with contextlib.suppress(OSError, ValueError):
+            self.process.stdin.close()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            self.process.wait(2)
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(self.process.pid, signal.SIGKILL)
+        self.process.wait()
+        self.stderr.close()
+
+
+def launchers(entries, scope):
+    """(label, command, args, env, note) for each distinct registered launcher to start."""
+    chosen, seen = [], set()
+    for entry in entries:
+        command, args = entry[3], entry[4]
+        usable = Path(command).is_file() and os.access(command, os.X_OK) and args[:1] \
+            and args[0] in check["LAUNCHER_MODES"]
+        key = (command, tuple(args), tuple(sorted(entry[5].items())))
+        if usable and key not in seen:
+            seen.add(key)
+            chosen.append((entry_label(entry), command, args, entry[5], None))
+    own = str(ROOT / "scripts/taiga-mcp")
+    if scope:
+        chosen = [item for item in chosen if item[2][1:2] == [scope]]
+        if not chosen:
+            chosen = [("this clone's launcher", own, ["full", scope], {},
+                       f"no client uses this scope; ran {own} full {scope}")]
+    elif not chosen:
+        chosen = [("this clone's launcher", own, ["full"], {}, f"no client registration found; ran {own} full")]
+    return chosen
+
+
+def mcp_source(args, env):
+    if len(args) > 1:
+        return f"vault scope {args[1]}"
+    merged = {**os.environ, **env}
+    return "environment" if all(merged.get(name) for name in TAIGA_NAMES) else "vault scope profile"
+
+
+def run_mcp(name, launcher, args, network, update_next, pin=None):
+    label, command, launch_args, env, note = launcher
+    mode = launch_args[0]
+    title = f"{label} ({mode})"
+    notes = [note] if note else []
+    full_env = {**os.environ, **CHILD_ENV, **env}
+    if pin:
+        full_env = network.pin_env(pin, full_env)
+    client = None
+    try:
+        client = McpClient([command, *launch_args], full_env, args.timeout)
+        client.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                      "clientInfo": {"name": "dv-doctor", "version": "1"}})
+        client.notify("notifications/initialized")
+        tools = {tool.get("name") for tool in client.request("tools/list").get("tools") or []
+                 if isinstance(tool, dict)}
+        if missing := [tool for tool in MCP_TOOLS[mode] if tool not in tools]:
+            return Row(name, "fail", f"{title}: the MCP server has no {', '.join(missing)}", notes, update_next)
+        session = client.call("get_default_session", {})
+        if not (isinstance(session, dict) and session.get("session_id")):
+            login_next = network.signed_in["next"] if network and network.signed_in else []
+            return Row(name, "fail", f"{title}: the MCP server could not sign in with {mcp_source(launch_args, env)}",
+                       notes, login_next)
+        if session["session_id"] != "default":  # pytaiga-mcp's fixed name for its auto-login
+            network.report.scrub(str(session["session_id"]))
+        summary = f"{title}: signed in"
+        if args.project:
+            target = project_target(args.project)
+            ident = target[2] if target else args.project
+            try:
+                if mode == "full":
+                    data = client.call("get_project", {"project_id": int(ident)}) if ident.isdigit() \
+                        else client.call("get_project_by_slug", {"slug": ident})
+                else:
+                    data = client.call("get_project_overview", {"project": ident})
+            except McpError as error:
+                if isinstance(error, (McpTimeout, McpExited)):
+                    raise
+                text = "not found" if re.search(r"\b404\b", str(error)) else str(error)
+                return Row(name, "fail", f"{summary}; project {ident}: {text}", notes + [str(error)])
+            found = data if isinstance(data, dict) and "id" in data else \
+                data.get("project") if isinstance(data, dict) else None
+            if not isinstance(found, dict) or found.get("id") is None:
+                text = data.get("error") if isinstance(data, dict) else data
+                return Row(name, "fail", f"{summary}; project {ident}: {first_line(str(text)) or 'not found'}", notes)
+            summary += f"; project {found.get('id')} {found.get('slug')} found"
+        return Row(name, "ok", summary, notes)
+    except McpTimeout:
+        return Row(name, "fail", f"{title}: the MCP server did not answer within {args.timeout:g} s", notes)
+    except McpExited:
+        return Row(name, "fail", f"{title}: the launcher exited: {client.last_error() or 'no message'}", notes)
+    except McpError as error:
+        return Row(name, "fail", f"{title}: {error}", notes)
+    except OSError as error:
+        return Row(name, "fail", f"{title}: {failure(error)}", notes)
+    finally:
+        if client:
+            client.stop()
+
+
+def proxy_address(text):
+    """argparse type for --proxy-address: an address, optionally with a port ([v6]:PORT for IPv6)."""
+    valid = re.fullmatch(r"\[[0-9A-Fa-f:.]+\](:\d+)?|[^\s:\[\]]+(:\d+)?", text)
+    if not valid and text.count(":") > 1:
+        with contextlib.suppress(ValueError):
+            valid = ipaddress.IPv6Address(text)
+    if not valid:
+        raise argparse.ArgumentTypeError(f"expected ADDR, ADDR:PORT or [IPv6]:PORT, not {text!r}")
+    return text
+
+
+def resolver_url(text):
+    """argparse type for --resolver: an http(s) URL, or none."""
+    if text != "none" and not re.match(r"^https?://[^/\s]+", text):
+        raise argparse.ArgumentTypeError(f"expected an http(s) URL or none, not {text!r}")
+    return text
+
+
+def parse(argv):
+    parser = argparse.ArgumentParser(
+        prog="doctor", description=__doc__.split("\n\n")[0],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="\n\n".join(__doc__.split("\n\n")[1:]) +
+               "\n\nExit codes: 0 every check is ok, 1 at least one check fails, 2 usage error,"
+               " 3 nothing fails but at least one check could not be determined.")
+    parser.add_argument("--scope", help="vault scope the launcher would use (profile or project/<name>);"
+                                        " default: the environment, else profile")
+    parser.add_argument("--project", metavar="SLUG|ID|URL",
+                        help="look up this Taiga project through the connection and the MCP server")
+    parser.add_argument("--timeout", type=check["seconds"], default=DEFAULT_TIMEOUT, metavar="SECONDS",
+                        help="bound every wait: each git command, HTTP request, DNS query, the"
+                             f" taiga-session run and each MCP response (default: {DEFAULT_TIMEOUT})")
+    parser.add_argument("--proxy-address", metavar="ADDR[:PORT]", type=proxy_address,
+                        help="the Pangolin proxy's public address, instead of asking public DNS")
+    parser.add_argument("--resolver", metavar="URL|none", type=resolver_url,
+                        help="DNS-over-HTTPS JSON resolver for the public address, or none to skip it"
+                             " (default: Cloudflare, then Google)")
+    args = parser.parse_args(argv)
+    if args.scope is not None and not envtool["SCOPE"].fullmatch(args.scope):
+        parser.error(f"--scope must be {envtool['SCOPE_HELP']}, not {args.scope!r}")
+    return args
+
+
+def main(argv=None):
+    args = parse(argv)
+    report = Report()
+    try:
+        return run(args, report)
+    except ERRORS as error:
+        # A check that failed in a way doctor did not foresee: report it, never a traceback.
+        print(report.clean(f"doctor: {failure(error)}"), file=sys.stderr)
+        return 3
+
+
+def run(args, report):
+    entries, unreadable, codex_names = read_clients()
+    for entry in entries:
+        report.scrub(*entry[5].values())
+    chosen = select_credentials(args.scope, report)
+    kind = chosen["kind"] if chosen["error"] is None else None
+    report.add(check_tools())
+    report.add(check_launcher())
+    mcp, error = run_update_check("checkout", check["check_taiga_mcp"], timeout=args.timeout)
+    if error:
+        report.add(error)
+        report.add(Row("taiga-mcp", "unknown", error.summary))
+        report.add(Row("capabilities", "unknown", "not run: the checkout could not be checked"))
+    else:
+        report.add(check_checkout(mcp))
+        report.add(check_revision(mcp))
+        report.add(check_capabilities(mcp, kind))
+    report.add(check_template(args.timeout))
+    report.add(check_clients(entries, unreadable, codex_names))
+    report.add(check_credentials(chosen, entries))
+    update_next = (mcp or {}).get("next") or \
+        [f"{sh('git', '-C', mcp['path']) if mcp and mcp.get('path') else 'git -C <checkout>'}"
+         " pull --ff-only && dv taiga-mcp install"]
+    if not chosen["complete"]:
+        reason = "not run: the credentials row has no complete Taiga login"
+        for name in ("connection", "proxy", "login") + (("project",) if args.project else ()) + ("mcp",):
+            report.add(Row(name, "unknown", reason))
+        return report.exit_code()
+    with tempfile.TemporaryDirectory(prefix="dv-doctor-") as tmp:
+        network = Network(args, report, chosen, tmp)
+        report.add(network.check_connection())
+        report.add(network.check_proxy())
+        report.add(network.check_login())
+        if args.project:
+            report.add(network.check_project())
+        started = launchers(entries, args.scope)
+        for launcher in started:
+            report.add(run_mcp("mcp", launcher, args, network, update_next))
+        state, detail = network.proxy_state or (None, None)
+        if state == "pinned":
+            for launcher in started:
+                report.add(run_mcp("mcp via proxy", launcher, args, network, update_next, pin=detail))
+        elif state in ("unknown", "fail"):
+            report.add(Row("mcp via proxy", state, f"not run: {detail}"))
+    return report.exit_code()
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("doctor: cancelled", file=sys.stderr)
+        sys.exit(130)

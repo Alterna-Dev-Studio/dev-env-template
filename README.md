@@ -53,6 +53,7 @@ You end up with your own private copy of this repository on GitHub, cloned to yo
 | `./scripts/taiga-comment.sh` | Comments on a Taiga item |
 | `dv update` | Merges the latest template into a `template-sync` branch of your copy |
 | `dv update --check [--timeout SECONDS]` | Reports whether your copy and the Taiga MCP checkout are behind; changes nothing |
+| `dv doctor [--scope S] [--project P]` | Checks tools, the Taiga MCP checkout, client registrations, the Taiga connection and the Pangolin proxy path; changes nothing |
 | `python3 -m unittest discover -s tests -v` | Runs the tests |
 
 `dv` (also `dev-env`) is on `PATH` in every shell that has loaded the profile and runs the scripts in `scripts/` from any directory; `dv --help` lists its commands. Scopes are `profile` or `project/<name>`. Before setup has run, or in a script that may start without the profile, call the scripts by path instead.
@@ -91,7 +92,7 @@ Each repository opts in by merging `examples/devcontainer.jsonc` into its devcon
 
 ## Taiga MCP
 
-Setup installs a local Taiga MCP server that reads its credentials from the vault, so no client configuration holds a password. If Taiga sits behind Pangolin, our login proxy, the server also needs a Pangolin token from the vault. Details: [docs/taiga-mcp.md](docs/taiga-mcp.md).
+Setup installs a local Taiga MCP server that reads its credentials from the vault, so no client configuration holds a password. If Taiga sits behind Pangolin, our login proxy, the server also needs a Pangolin token from the vault. Details: [docs/taiga-mcp.md](docs/taiga-mcp.md). When the MCP server can't reach a project, run `dv doctor --project <slug>`: it shows which account, instance and network path the server uses, and what to fix ([details](docs/taiga-mcp.md#diagnose-with-dv-doctor)).
 
 ## Agent skills
 
